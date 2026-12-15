@@ -1,5 +1,6 @@
 pub mod gh;
 pub mod git;
+mod monitor;
 pub mod tmux;
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,8 @@ pub struct Session {
     pub started: bool,
     #[serde(skip)]
     pub log: String,
+    #[serde(skip)]
+    monitor: monitor::Monitor,
 }
 
 impl Session {
@@ -113,6 +116,7 @@ impl Session {
             sample: false,
             started: false,
             log: String::new(),
+            monitor: Default::default(),
         }
     }
 
@@ -169,13 +173,17 @@ impl Session {
             return Err("追加指示を入力してください".into());
         }
         send(&self.id, text)?;
-        if self.status == Status::Attention {
+        self.monitor = Default::default();
+        if matches!(self.status, Status::Attention | Status::Review) {
             self.change(Status::Running, None);
         }
         Ok(())
     }
 
     pub fn change(&mut self, status: Status, reason: Option<Reason>) {
+        if !matches!(status, Status::Running | Status::Attention) {
+            self.monitor = Default::default();
+        }
         self.status = status;
         self.attention_reason = if status == Status::Attention {
             Some(reason.unwrap_or(Reason::Waiting))
@@ -183,19 +191,6 @@ impl Session {
             None
         };
         self.updated_at = now();
-    }
-
-    pub fn observe(&mut self, log: String) {
-        if log == self.log {
-            return;
-        }
-        self.log = log;
-        self.last_activity_at = now();
-        if let Some(reason) = tmux::detect(&self.log) {
-            self.change(Status::Attention, Some(reason));
-        } else if self.status == Status::Attention {
-            self.change(Status::Running, None);
-        }
     }
 }
 
@@ -324,10 +319,7 @@ impl Store {
                 continue;
             }
             match tmux::capture(&s.id) {
-                Ok(log) if log != s.log => {
-                    s.observe(log);
-                    dirty = true;
-                }
+                Ok(log) => dirty |= s.observe(log),
                 Err(e) if s.log != e => {
                     s.log = e;
                     s.change(Status::Attention, Some(Reason::Error));
