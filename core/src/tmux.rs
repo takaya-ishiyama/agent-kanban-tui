@@ -40,6 +40,10 @@ pub fn start(s: &Session) -> Result<()> {
     run(cmd().args([
         "new-session",
         "-d",
+        "-x",
+        "200",
+        "-y",
+        "50",
         "-s",
         &s.id,
         "-c",
