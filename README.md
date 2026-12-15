@@ -1,0 +1,75 @@
+# agent-kanban-tui
+
+Claude / Muse のセッションを5列で追う Linux・macOS 向けの端末アプリ。Rust、ratatui、crossterm を使い、単一の実行ファイルを生成します。GUI版 agent-kanban と同じ JSON と tmux サーバーを使います。
+
+## 起動
+
+Rust stable と日本語表示対応の端末を用意してください。140列×30行以上を推奨します。実セッションには tmux と選んだエージェントの CLI が必要です。git はブランチ取得、認証済みの gh は Issue / PR 情報取得用です。
+
+```sh
+export RUSTUP_HOME="$HOME/workspace/tools/rustup"
+export CARGO_HOME="$HOME/workspace/tools/cargo"
+export PATH="$CARGO_HOME/bin:$PATH"
+cargo run
+cargo run -- --seed
+cargo build --release
+```
+
+初回はファイルがない場合だけサンプル7件を保存します。`--seed` は既存のサンプルだけを入れ替えます。サンプル操作でエージェントは起動しません。実行ファイルは `target/release/agent-kanban-tui` です。
+
+## 操作
+
+| 画面 | キー・操作 | 動作 |
+| --- | --- | --- |
+| ボード | h / l、← / →、Tab | 前後の列へ移動。Tab は次列 |
+| ボード | j / k、↓ / ↑ | 列内で選択 |
+| ボード | Enter、n | 詳細、追加 |
+| ボード | f | すべて → 要対応 → 実行中 → レビュー可 |
+| ボード | / | タイトル・パス・ブランチ・指示文・エージェント・番号を検索 |
+| 検索 | Enter、Esc | 確定、検索解除 |
+| ボード | Esc、r | 検索とフィルタ解除、JSON再読込 |
+| ボード | ?、q | ヘルプ、終了 |
+| ボード | ホバー、クリック、ホイール | 強調、選択、対象列のスクロール |
+| ボード | 別の列にドラッグ | 状態変更。実行中列への移動で起動・再開 |
+| 詳細 | 1 / 2 / 3 / 4 / 5 | 未着手 / 実行中 / 要対応 / レビュー可 / 完了 |
+| 詳細 | p、a | 一時停止・再開、アーカイブ |
+| 詳細 | Esc、Enter、q | ボードへ戻る |
+| 追加 | Tab / Shift+Tab、↓ / ↑ | 項目移動 |
+| 追加 | ← / →、Space | エージェント切替 |
+| 追加 | Enter、Esc | 次の項目へ進み最後に登録、取消 |
+| 全画面 | Ctrl+C | 終了 |
+
+追加時はタイトル、既存ディレクトリのパス、指示文、エージェントを指定します。登録後は未着手です。詳細で 2 を押すと実際に CLI に指示が渡ります。詳細の接続コマンドを別端末で実行すると返答できます。tmux から離れるには Ctrl+B に続けて d を押します。
+
+約1秒ごとに実行中・要対応セッションの tmux 出力を取得します。最終行の質問やエラー表記から推定するため、誤判定はあり得ます。一時停止は実行中列に表示されます。完了やアーカイブはプロセスを終了しません。GUI版と同様、一時停止から別状態に移すとプロセスを再開します。
+
+## 共有データ
+
+- Linux は `${XDG_DATA_HOME:-$HOME/.local/share}/dev.agent-kanban.desktop/sessions.json`
+- macOS は `~/Library/Application Support/dev.agent-kanban.desktop/sessions.json`
+- tmux は `-L agent-kanban` を使用。セッション名は JSON の id です。
+- JSON はアーカイブ済みを含む配列です。ログはメモリ内に限定します。
+
+GUI版とTUI版はそれぞれ読み込んだ配列全体を保存します。同時に更新すると変更が失われる可能性があるため、比較時は片方を終了してからもう片方を起動してください。1秒ごとの監視対象は tmux です。外部で変更された JSON は r で読み直せます。
+
+## 開発
+
+```sh
+rustup component add rustfmt clippy
+cargo test --manifest-path core/Cargo.toml
+cargo test
+cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+`core/` にモデル、ストア、ボードの選択処理、tmux・git・gh 連携があります。ルートのテストには TestBackend による描画確認を含みます。GitHub Actions では Ubuntu と macOS で検査します。
+
+## GUI版との比較メモ
+
+| 比較項目 | GUI | TUI | 実測・所感 |
+| --- | --- | --- | --- |
+| 要対応を見つけるまで | 状態フィルタ | f、/ | 未計測 |
+| セッション追加 | フォーム、worktree 作成 | キー入力、既存ディレクトリ | 未計測 |
+| 返信まで | ターミナル起動 | 接続コマンド表示 | 未計測 |
+| Issue / PR | 詳細取得・ブラウザ表示 | 既存番号表示、gh 取得関数あり | 未計測 |

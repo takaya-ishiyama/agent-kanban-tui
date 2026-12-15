@@ -1,0 +1,368 @@
+pub mod gh;
+pub mod git;
+pub mod tmux;
+
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+pub fn run(cmd: &mut Command) -> Result<String> {
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{:?}: {e}", cmd.get_program()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{:?}: {} {}",
+            cmd.get_program(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Todo,
+    Running,
+    Attention,
+    Review,
+    Done,
+    Paused,
+    Archived,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    Waiting,
+    Error,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub enum Agent {
+    Claude,
+    Muse,
+}
+
+impl Agent {
+    pub fn executable(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Muse => "muse",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub instruction: String,
+    pub project_path: String,
+    pub branch: String,
+    pub worktree_path: Option<String>,
+    pub agent: Agent,
+    pub status: Status,
+    pub attention_reason: Option<Reason>,
+    pub issue_number: Option<u32>,
+    pub pr_number: Option<u32>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub last_activity_at: u64,
+    pub sample: bool,
+    pub started: bool,
+    #[serde(skip)]
+    pub log: String,
+}
+
+impl Session {
+    pub fn new(title: String, project_path: String, instruction: String, agent: Agent) -> Self {
+        let time = now();
+        Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            title,
+            project_path,
+            instruction,
+            agent,
+            branch: String::new(),
+            worktree_path: None,
+            status: Status::Todo,
+            attention_reason: None,
+            issue_number: None,
+            pr_number: None,
+            created_at: time,
+            updated_at: time,
+            last_activity_at: time,
+            sample: false,
+            started: false,
+            log: String::new(),
+        }
+    }
+
+    pub fn change(&mut self, status: Status, reason: Option<Reason>) {
+        self.status = status;
+        self.attention_reason = if status == Status::Attention {
+            Some(reason.unwrap_or(Reason::Waiting))
+        } else {
+            None
+        };
+        self.updated_at = now();
+    }
+
+    pub fn observe(&mut self, log: String) {
+        if log == self.log {
+            return;
+        }
+        self.log = log;
+        self.last_activity_at = now();
+        if let Some(reason) = tmux::detect(&self.log) {
+            self.change(Status::Attention, Some(reason));
+        } else if self.status == Status::Attention {
+            self.change(Status::Running, None);
+        }
+    }
+}
+
+pub struct Store {
+    pub path: PathBuf,
+    pub sessions: Vec<Session>,
+}
+
+impl Store {
+    pub fn load(path: PathBuf) -> Result<Self> {
+        let sessions = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok(Self { path, sessions })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = self
+            .path
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let bytes = serde_json::to_vec_pretty(&self.sessions).map_err(|e| e.to_string())?;
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|_| fs::rename(tmp, &self.path))
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transitions_and_storage() {
+        let mut s = Session::new("test".into(), "/tmp".into(), "task".into(), Agent::Muse);
+        s.change(Status::Running, None);
+        s.observe("Continue? [y/n]".into());
+        assert_eq!(s.attention_reason, Some(Reason::Waiting));
+        s.observe("working".into());
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(s.attention_reason, None);
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut store = Store::load(path.clone()).unwrap();
+        store.sessions.push(s);
+        store.save().unwrap();
+        let loaded = Store::load(path.clone()).unwrap();
+        assert_eq!(loaded.sessions[0].instruction, "task");
+        assert!(loaded.sessions[0].log.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+impl Store {
+    pub fn open(seed: bool) -> Result<Self> {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME 未設定")?;
+        #[cfg(target_os = "macos")]
+        let base = home.join("Library/Application Support");
+        #[cfg(not(target_os = "macos"))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        let dir = base.join("dev.agent-kanban.desktop");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("sessions.json");
+        let first = !path.try_exists().map_err(|e| e.to_string())?;
+        let mut store = Self::load(path)?;
+        if first || seed {
+            store.seed();
+            store.save()?;
+        }
+        Ok(store)
+    }
+
+    pub fn seed(&mut self) {
+        use Status::*;
+        self.sessions.retain(|s| !s.sample);
+
+        for (i, (title, project, branch, state)) in [
+            ("検索結果の並び順を調整", "atlas", "fix/search", Todo),
+            ("設定画面の多言語対応", "orbit", "feat/i18n", Running),
+            ("API の型定義を更新", "atlas", "feat/schema", Running),
+            ("認証フローの統合テスト", "atlas", "test/auth", Attention),
+            ("CI キャッシュの修正", "orbit", "fix/cache", Attention),
+            ("通知センターの実装", "orbit", "feat/inbox", Review),
+            ("依存パッケージの更新", "atlas", "chore/deps", Done),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut s = Session::new(
+                title.into(),
+                format!("/demo/{project}"),
+                format!("{title}を行い、テスト結果を報告してください。"),
+                if i % 2 == 0 {
+                    Agent::Claude
+                } else {
+                    Agent::Muse
+                },
+            );
+            s.sample = true;
+            s.created_at -= (i as u64 + 1) * 425;
+            s.branch = branch.into();
+            s.issue_number = Some(124 + i as u32);
+            if i >= 5 {
+                s.pr_number = Some(180 + i as u32);
+            }
+            s.change(state, (i == 4).then_some(Reason::Error));
+            self.sessions.push(s);
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let mut dirty = false;
+        for s in &mut self.sessions {
+            if s.sample || !s.started || !matches!(s.status, Status::Running | Status::Attention) {
+                continue;
+            }
+            match tmux::capture(&s.id) {
+                Ok(log) if log != s.log => {
+                    s.observe(log);
+                    dirty = true;
+                }
+                Err(e) if s.log != e => {
+                    s.log = e;
+                    s.change(Status::Attention, Some(Reason::Error));
+                    dirty = true;
+                }
+                _ => {}
+            }
+        }
+
+        dirty
+    }
+}
+
+pub const LANES: [Status; 5] = [
+    Status::Todo,
+    Status::Running,
+    Status::Attention,
+    Status::Review,
+    Status::Done,
+];
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Todo => "未着手",
+            Self::Running => "実行中",
+            Self::Attention => "要対応",
+            Self::Review => "レビュー可",
+            Self::Done => "完了",
+            Self::Paused => "一時停止",
+            Self::Archived => "アーカイブ",
+        }
+    }
+}
+
+impl Session {
+    pub fn lane(&self) -> Status {
+        match self.status {
+            Status::Paused => Status::Running,
+            other => other,
+        }
+    }
+
+    pub fn badge(&self) -> &'static str {
+        match (self.status, self.attention_reason) {
+            (Status::Attention, Some(Reason::Error)) => "エラー停止",
+            (Status::Attention, _) => "返答待ち",
+            _ => self.status.label(),
+        }
+    }
+
+    pub fn transition(&mut self, status: Status) -> Result<()> {
+        if self.status == status && status != Status::Running {
+            return Ok(());
+        }
+        if !self.sample {
+            if status == Status::Paused {
+                if !self.started {
+                    return Err("未起動です".into());
+                }
+                tmux::signal(&self.id, true)?;
+            } else if self.status == Status::Paused {
+                tmux::signal(&self.id, false)?;
+            }
+            if status == Status::Running && (!self.started || tmux::capture(&self.id).is_err()) {
+                tmux::start(self)?;
+                self.started = true;
+                self.log.clear();
+            }
+        }
+        self.change(status, None);
+
+        Ok(())
+    }
+}
+
+mod board;
+pub use board::{Board, links};
+
+#[cfg(test)]
+mod compatibility {
+    use super::*;
+
+    #[test]
+    fn gui_json_round_trip() {
+        let input = serde_json::json!([{
+            "id": "1234567890abcdef1234567890abcdef",
+            "title": "test", "instruction": "task", "project_path": "/tmp",
+            "branch": "test", "worktree_path": "/tmp/tree", "agent": "Claude",
+            "status": "attention", "attention_reason": "error",
+            "issue_number": 22, "pr_number": null,
+            "created_at": 1, "updated_at": 2, "last_activity_at": 3,
+            "sample": false, "started": true
+        }]);
+        let mut items: Vec<Session> = serde_json::from_value(input.clone()).unwrap();
+        items[0].log = "private".into();
+        assert_eq!(serde_json::to_value(items).unwrap(), input);
+    }
+}
