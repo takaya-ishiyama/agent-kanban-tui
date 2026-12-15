@@ -1,3 +1,4 @@
+mod agent_session;
 pub mod gh;
 pub mod git;
 mod monitor;
@@ -54,7 +55,7 @@ pub enum Reason {
     Error,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 pub enum Agent {
     Claude,
     Muse,
@@ -80,6 +81,10 @@ pub struct Session {
     pub branch: String,
     pub worktree_path: Option<String>,
     pub agent: Agent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
+    #[serde(skip)]
+    codex_baseline: Option<agent_session::Baseline>,
     pub status: Status,
     pub attention_reason: Option<Reason>,
     pub issue_number: Option<u32>,
@@ -104,6 +109,8 @@ impl Session {
             project_path,
             instruction,
             agent,
+            agent_session_id: None,
+            codex_baseline: None,
             branch: String::new(),
             worktree_path: None,
             status: Status::Todo,
@@ -146,6 +153,10 @@ impl Session {
             return Err("未着手のみ編集できます".into());
         }
         let draft = Self::validated(title, path, instruction, agent)?;
+        if self.agent != draft.agent || self.project_path != draft.project_path {
+            self.agent_session_id = None;
+            self.codex_baseline = None;
+        }
         if self.project_path != draft.project_path {
             self.worktree_path = None;
         }
@@ -313,7 +324,7 @@ impl Store {
     }
 
     pub fn poll(&mut self) -> bool {
-        let mut dirty = false;
+        let mut dirty = agent_session::detect(&mut self.sessions);
         for s in &mut self.sessions {
             if s.sample || !s.started || !matches!(s.status, Status::Running | Status::Attention) {
                 continue;
@@ -385,7 +396,7 @@ impl Session {
                 tmux::signal(&self.id, false)?;
             }
             if status == Status::Running && (!self.started || tmux::capture(&self.id).is_err()) {
-                tmux::start(self)?;
+                self.launch(tmux::start)?;
                 self.started = true;
                 self.log.clear();
             }

@@ -34,24 +34,23 @@ fn cmd() -> Command {
     c
 }
 
-pub fn start(s: &Session) -> Result<()> {
-    let dir = s.worktree_path.as_ref().unwrap_or(&s.project_path);
+pub(crate) fn start(s: &Session, argv: &[&str]) -> Result<()> {
     // Multiple argv entries avoid tmux's single-command shell evaluation.
-    run(cmd().args([
-        "new-session",
-        "-d",
-        "-x",
-        "200",
-        "-y",
-        "50",
-        "-s",
-        &s.id,
-        "-c",
-        dir,
-        "--",
-        s.agent.executable(),
-        &s.instruction,
-    ]))
+    run(cmd()
+        .args([
+            "new-session",
+            "-d",
+            "-x",
+            "200",
+            "-y",
+            "50",
+            "-s",
+            &s.id,
+            "-c",
+            s.launch_dir(),
+            "--",
+        ])
+        .args(argv))
     .map(drop)
 }
 
