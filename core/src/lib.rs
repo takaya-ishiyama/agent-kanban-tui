@@ -116,6 +116,65 @@ impl Session {
         }
     }
 
+    pub fn validated(title: &str, path: &str, instruction: &str, agent: Agent) -> Result<Self> {
+        let dir = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        if !dir.is_dir()
+            || title.trim().is_empty()
+            || instruction.trim().is_empty()
+            || instruction.trim_start().starts_with('-')
+        {
+            return Err(
+                "ディレクトリ・タイトル・指示文を確認してください（先頭の - は不可）".into(),
+            );
+        }
+        let mut s = Self::new(
+            title.into(),
+            dir.to_string_lossy().into_owned(),
+            instruction.into(),
+            agent,
+        );
+        s.branch = git::branch(&s.project_path).unwrap_or_default();
+        Ok(s)
+    }
+
+    pub fn edit(&mut self, title: &str, path: &str, instruction: &str, agent: Agent) -> Result<()> {
+        if self.status != Status::Todo {
+            return Err("未着手のみ編集できます".into());
+        }
+        let draft = Self::validated(title, path, instruction, agent)?;
+        if self.project_path != draft.project_path {
+            self.worktree_path = None;
+        }
+        self.title = draft.title;
+        self.project_path = draft.project_path;
+        self.instruction = draft.instruction;
+        self.agent = draft.agent;
+        self.branch = match &self.worktree_path {
+            Some(dir) => git::branch(dir).unwrap_or_default(),
+            None => draft.branch,
+        };
+        self.updated_at = now();
+        Ok(())
+    }
+
+    pub fn send_instruction(&mut self, text: &str) -> Result<()> {
+        self.send_with(text, tmux::send_instruction)
+    }
+
+    fn send_with(&mut self, text: &str, send: impl FnOnce(&str, &str) -> Result<()>) -> Result<()> {
+        if !self.started || self.sample {
+            return Err("未起動です".into());
+        }
+        if text.trim().is_empty() {
+            return Err("追加指示を入力してください".into());
+        }
+        send(&self.id, text)?;
+        if self.status == Status::Attention {
+            self.change(Status::Running, None);
+        }
+        Ok(())
+    }
+
     pub fn change(&mut self, status: Status, reason: Option<Reason>) {
         self.status = status;
         self.attention_reason = if status == Status::Attention {
@@ -366,5 +425,63 @@ mod compatibility {
         let mut items: Vec<Session> = serde_json::from_value(input.clone()).unwrap();
         items[0].log = "private".into();
         assert_eq!(serde_json::to_value(items).unwrap(), input);
+    }
+}
+
+#[cfg(test)]
+mod action_tests {
+    use super::*;
+
+    #[test]
+    fn edit_only_todo() {
+        let mut s = Session::new("old".into(), "/old".into(), "task".into(), Agent::Claude);
+        let id = s.id.clone();
+        s.created_at = 1;
+        s.updated_at = 0;
+        s.branch = "stale".into();
+        for (title, path, task) in [
+            (" ", ".", "ok"),
+            ("x", "Cargo.toml", "ok"),
+            ("x", ".", " "),
+            ("x", ".", " -flag"),
+        ] {
+            assert!(s.edit(title, path, task, Agent::Muse).is_err());
+        }
+        assert_eq!(s.title, "old");
+        s.edit("new", ".", "next", Agent::Codex).unwrap();
+        assert_eq!(
+            (s.id.as_str(), s.created_at, s.status),
+            (id.as_str(), 1, Status::Todo)
+        );
+        assert!(s.updated_at > 0);
+        assert_eq!(
+            s.project_path,
+            fs::canonicalize(".").unwrap().to_string_lossy()
+        );
+        assert_eq!(s.branch, git::branch(".").unwrap_or_default());
+        assert_eq!(s.instruction, "next");
+        assert_eq!(s.agent.executable(), "codex");
+        s.status = Status::Running;
+        assert!(s.edit("bad", ".", "task", Agent::Muse).is_err());
+        assert_eq!(s.title, "new");
+    }
+
+    #[test]
+    fn send_only_resumes_after_success() {
+        let mut s = Session::new("x".into(), ".".into(), "task".into(), Agent::Claude);
+        assert!(s.send_with("x", |_, _| panic!()).is_err());
+        s.started = true;
+        s.change(Status::Attention, None);
+        assert!(s.send_with("  ", |_, _| panic!()).is_err());
+        assert!(s.send_with("x", |_, _| Err("missing".into())).is_err());
+        assert_eq!(s.status, Status::Attention);
+        let id = s.id.clone();
+        s.send_with("-x $(echo hi)", |target, text| {
+            assert_eq!((target, text), (id.as_str(), "-x $(echo hi)"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.status, Status::Running);
+        assert!(s.attention_reason.is_none());
     }
 }

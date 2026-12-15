@@ -1,5 +1,4 @@
-use crate::{Agent, LANES, Result, Session, Status, Store, git};
-use std::fs;
+use crate::{Agent, LANES, Result, Session, Status, Store};
 
 pub struct Board {
     pub store: Store,
@@ -85,19 +84,7 @@ impl Board {
 
     pub fn add(&mut self, fields: &[String; 3], agent: Agent) -> Result<()> {
         let [title, path, task] = fields.each_ref().map(|x| x.trim());
-        let dir = fs::canonicalize(path).map_err(|e| e.to_string())?;
-        if !dir.is_dir() || title.is_empty() || task.is_empty() || task.starts_with('-') {
-            return Err(
-                "タイトル・ディレクトリ・指示文（先頭の - は不可）を確認してください".into(),
-            );
-        }
-        let mut s = Session::new(
-            title.into(),
-            dir.to_string_lossy().into_owned(),
-            task.into(),
-            agent,
-        );
-        s.branch = git::branch(&s.project_path).unwrap_or_default();
+        let s = Session::validated(title, path, task, agent)?;
         self.store.sessions.insert(0, s);
         if let Err(e) = self.store.save() {
             self.store.sessions.remove(0);

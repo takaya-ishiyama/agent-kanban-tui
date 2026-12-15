@@ -20,6 +20,7 @@ const HELP: &str = "
   / 検索    Enter 確定    Esc 解除
   クリック 選択    ホイール スクロール    ドラッグ 状態変更
 
+  詳細で e 未着手を編集    i 起動済みに追加指示
   詳細で 1〜5 列変更    p 一時停止・再開    a アーカイブ
   実行中への移動でエージェントを起動します。
   完了・アーカイブでもプロセスは終了しません。
@@ -201,6 +202,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         filter,
     );
     app.hits.clear();
+    let detail_hint;
     let hint = match app.mode {
         Mode::Board | Mode::Search => {
             board(f, body, app);
@@ -219,9 +221,39 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Mode::Detail(i) => {
             detail(f, body, &app.board.store.sessions[i]);
-            " 1 未着手  2 実行・起動  3 要対応  4 レビュー可  5 完了  p 停止/再開  a アーカイブ  Esc 戻る"
+            let s = &app.board.store.sessions[i];
+            let edit = if s.status == Status::Todo {
+                " e 編集 "
+            } else {
+                ""
+            };
+            let send = if s.started && !s.sample {
+                " i 追加指示 "
+            } else {
+                ""
+            };
+            detail_hint = format!(
+                "{edit}{send} 1 未着手  2 実行・起動  3 要対応  4 レビュー可  5 完了  p 停止/再開  a アーカイブ  Esc 戻る"
+            );
+            &detail_hint
         }
-        Mode::New => {
+        Mode::Instruction(i) => {
+            let [info, input] = Layout::vertical([Min(0), Length(3)]).areas(body);
+            detail(f, info, &app.board.store.sessions[i]);
+            let line = Line::from(format!("{}▏", app.fields[0]));
+            let offset = line
+                .width()
+                .saturating_sub(input.width.saturating_sub(2) as usize);
+            f.render_widget(
+                Paragraph::new(line)
+                    .scroll((0, offset as u16))
+                    .block(panel("追加指示"))
+                    .fg(AMBER),
+                input,
+            );
+            " Enter 送信  Esc 取消"
+        }
+        Mode::Form(edit) => {
             let areas: [Rect; 4] =
                 Layout::vertical([Length(3), Length(3), Min(3), Length(3)]).areas(body);
             for (i, label) in ["タイトル", "プロジェクトパス", "指示文", "エージェント"]
@@ -244,7 +276,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     areas[i],
                 );
             }
-            " Tab/↑↓ 項目  ←→ エージェント選択  Enter 次へ・最後に登録  Esc 取消"
+            if edit.is_some() {
+                " 編集  Tab/↑↓ 項目  ←→ エージェント選択  Enter 保存  Esc 取消"
+            } else {
+                " Tab/↑↓ 項目  ←→ エージェント選択  Enter 次へ・最後に登録  Esc 取消"
+            }
         }
     };
     let text = if app.notice.is_empty() {

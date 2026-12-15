@@ -15,7 +15,8 @@ enum Mode {
     Board,
     Help,
     Search,
-    New,
+    Form(Option<usize>),
+    Instruction(usize),
     Detail(usize),
 }
 
@@ -106,8 +107,16 @@ impl App {
                 }
                 b.reset_view();
             }
-            Mode::New => match key {
-                Esc => self.mode = Mode::Board,
+            Mode::Form(edit) => match key {
+                Esc => self.mode = edit.map_or(Mode::Board, Mode::Detail),
+                Enter if edit.is_some() => {
+                    let i = edit.unwrap();
+                    let [title, path, task] = self.fields.each_ref().map(|x| x.trim());
+                    b.store.sessions[i].edit(title, path, task, self.agent)?;
+                    self.dirty = true;
+                    self.mode = Mode::Detail(i);
+                    self.flush()?;
+                }
                 Tab | Down => self.field = (self.field + 1) % 4,
                 BackTab | Up => self.field = (self.field + 3) % 4,
                 Enter if self.field < 3 => self.field += 1,
@@ -131,7 +140,40 @@ impl App {
                 }
                 _ => {}
             },
+            Mode::Instruction(i) => match key {
+                Esc => self.mode = Mode::Detail(i),
+                Enter if !self.fields[0].trim().is_empty() => {
+                    let s = &mut b.store.sessions[i];
+                    let status = s.status;
+                    s.send_instruction(&self.fields[0])?;
+                    self.dirty |= status != s.status;
+                    b.focus(i);
+                    self.mode = Mode::Detail(i);
+                    self.flush()?;
+                    self.notice = "送信しました".into();
+                }
+                Char(c) => self.fields[0].push(c),
+                Backspace => {
+                    self.fields[0].pop();
+                }
+                _ => {}
+            },
             Mode::Detail(i) => match key {
+                Char('e') if b.store.sessions[i].status == Status::Todo => {
+                    let s = &b.store.sessions[i];
+                    self.fields = [
+                        s.title.clone(),
+                        s.project_path.clone(),
+                        s.instruction.clone(),
+                    ];
+                    self.agent = s.agent;
+                    self.field = 0;
+                    self.mode = Mode::Form(Some(i));
+                }
+                Char('i') if b.store.sessions[i].started && !b.store.sessions[i].sample => {
+                    self.fields[0].clear();
+                    self.mode = Mode::Instruction(i);
+                }
                 Esc | Char('q') | Enter => self.mode = Mode::Board,
                 Char(c @ '1'..='5') => self.change(i, LANES[c as usize - '1' as usize])?,
                 Char('a') => self.change(i, Status::Archived)?,
@@ -174,7 +216,7 @@ impl App {
                 Char('n') => {
                     self.fields = Default::default();
                     self.field = 0;
-                    self.mode = Mode::New;
+                    self.mode = Mode::Form(None);
                 }
                 Enter => {
                     if let Some(i) = b.selected() {
@@ -274,6 +316,36 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_actions_and_cancel() {
+        use KeyCode::{Char, Enter, Esc};
+        let mut store = Store {
+            path: Default::default(),
+            sessions: vec![],
+        };
+        store.seed();
+        let mut app = App::new(store);
+        app.mode = Mode::Detail(0);
+        app.key(Char('e')).unwrap();
+        assert!(matches!(app.mode, Mode::Form(Some(0))));
+        assert_eq!(app.fields[0], app.board.store.sessions[0].title);
+        app.key(Char('x')).unwrap();
+        app.key(Esc).unwrap();
+        app.key(Char('i')).unwrap();
+        assert!(matches!(app.mode, Mode::Detail(0)));
+        let s = &mut app.board.store.sessions[0];
+        assert_ne!(s.title, app.fields[0]);
+        s.status = Status::Running;
+        s.sample = false;
+        s.started = true;
+        app.key(Char('e')).unwrap();
+        app.key(Char('i')).unwrap();
+        app.key(Enter).unwrap();
+        assert!(matches!(app.mode, Mode::Instruction(0)));
+        app.key(Esc).unwrap();
+        assert!(matches!(app.mode, Mode::Detail(0)));
+    }
 
     #[test]
     fn filter_open_and_search() {

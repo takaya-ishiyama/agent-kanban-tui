@@ -55,6 +55,22 @@ pub fn capture(id: &str) -> Result<String> {
     run(cmd().args(["capture-pane", "-p", "-S", "-40", "-t", &format!("={id}:")]))
 }
 
+fn instruction_commands(id: &str, text: &str) -> [Command; 2] {
+    let target = format!("={id}:");
+    let mut literal = cmd();
+    literal.args(["send-keys", "-t", &target, "-l", "--", text]);
+    let mut enter = cmd();
+    enter.args(["send-keys", "-t", &target, "Enter"]);
+    [literal, enter]
+}
+
+pub fn send_instruction(id: &str, text: &str) -> Result<()> {
+    for mut command in instruction_commands(id, text) {
+        run(&mut command)?;
+    }
+    Ok(())
+}
+
 pub fn signal(id: &str, pause: bool) -> Result<()> {
     let pid = run(cmd().args([
         "display-message",
@@ -86,4 +102,28 @@ mod tests {
         assert_eq!(detect("error: old\nworking"), None);
         assert_eq!(detect(""), None);
     }
+}
+
+#[test]
+fn literal_then_enter() {
+    let text = "-n $(echo hi) ; 日本語";
+    let [literal, enter] = instruction_commands("abc", text);
+    assert_eq!(literal.get_program(), "tmux");
+    assert_eq!(
+        literal.get_args().collect::<Vec<_>>(),
+        [
+            "-L",
+            "agent-kanban",
+            "send-keys",
+            "-t",
+            "=abc:",
+            "-l",
+            "--",
+            text
+        ]
+    );
+    assert_eq!(
+        enter.get_args().collect::<Vec<_>>(),
+        ["-L", "agent-kanban", "send-keys", "-t", "=abc:", "Enter"]
+    );
 }
