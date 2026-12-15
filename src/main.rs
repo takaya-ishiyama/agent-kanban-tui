@@ -116,9 +116,13 @@ impl App {
                     self.mode = Mode::Board;
                 }
                 Left | Right | Char(' ') if self.field == 3 => {
-                    self.agent = match self.agent {
-                        Agent::Muse => Agent::Claude,
-                        Agent::Claude => Agent::Muse,
+                    self.agent = match (key, self.agent) {
+                        (Left, Agent::Claude) => Agent::Codex,
+                        (Left, Agent::Codex) => Agent::Muse,
+                        (Left, Agent::Muse) => Agent::Claude,
+                        (_, Agent::Claude) => Agent::Muse,
+                        (_, Agent::Muse) => Agent::Codex,
+                        (_, Agent::Codex) => Agent::Claude,
                     };
                 }
                 Char(c) if self.field < 3 => self.fields[self.field].push(c),

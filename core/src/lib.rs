@@ -57,6 +57,7 @@ pub enum Reason {
 pub enum Agent {
     Claude,
     Muse,
+    Codex,
 }
 
 impl Agent {
@@ -64,6 +65,7 @@ impl Agent {
         match self {
             Self::Claude => "claude",
             Self::Muse => "muse",
+            Self::Codex => "codex",
         }
     }
 }
