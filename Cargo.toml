@@ -7,3 +7,5 @@ edition = "2024"
 kanban = { path = "core" }
 ratatui = "0.30.2"
 crossterm = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

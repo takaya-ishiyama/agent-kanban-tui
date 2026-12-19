@@ -15,7 +15,7 @@ const KEYS: &str =
     " hjkl/矢印 選択  Tab 次列  Enter 詳細  n 追加  f 絞込  / 検索  r 再読込  ? ヘルプ  q 終了";
 const HELP: &str = "
   h/l ←/→ 列移動（空の列は飛ばす）    j/k ↑/↓ カード移動    Tab 次列
-  Enter 詳細    n 追加    r JSON再読込    q 終了
+  Enter 詳細    n 追加    r JSON再読込    w worktree    q 終了
   f すべて → 要対応 → 実行中 → レビュー可
   / 検索    Enter 確定    Esc 解除
   クリック 選択    ホイール スクロール    ドラッグ 状態変更
@@ -187,12 +187,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Block::default().bg(Color::Rgb(13, 17, 25)).fg(Color::White),
         area,
     );
+    if app.mode == Mode::Worktree {
+        return app.trees.draw(f);
+    }
     let [top, filter, body, footer] =
         Layout::vertical([Length(1), Length(1), Min(0), Length(1)]).areas(area);
     f.render_widget(
-        Paragraph::new(summary(&app.board.store.sessions))
-            .bold()
-            .fg(AMBER),
+        Paragraph::new(format!(
+            " [カンバン] worktree(w)  {}",
+            summary(&app.board.store.sessions)
+        ))
+        .bold()
+        .fg(AMBER),
         top,
     );
     let name = app.board.filter_status().map_or("すべて", Status::label);
@@ -204,6 +210,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
     let detail_hint;
     let hint = match app.mode {
+        Mode::Worktree => unreachable!(),
         Mode::Board | Mode::Search => {
             board(f, body, app);
             if app.mode == Mode::Search {
