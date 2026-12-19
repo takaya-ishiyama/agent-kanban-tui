@@ -64,25 +64,6 @@ fn split_command(value: &str) -> Option<Vec<String>> {
     Some(args)
 }
 
-#[derive(Deserialize)]
-struct Worktree {
-    id: String,
-    task: String,
-    branch: String,
-    repo: String,
-    path: String,
-    base: String,
-    agent: Option<String>,
-    created_at: serde_json::Value,
-    last_activity_at: serde_json::Value,
-    dirty_files: u64,
-    ahead: Option<u64>,
-    behind: Option<u64>,
-    merged: Option<bool>,
-    exists: bool,
-    stale_days: u64,
-}
-
 fn timestamp(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => "-".into(),
@@ -108,66 +89,142 @@ fn timestamp(value: &serde_json::Value) -> String {
     }
 }
 
-impl Worktree {
+/// Metadata from awt, when it is available. This is an overlay only:
+/// the list itself always comes from standard git.
+#[derive(Deserialize, Clone)]
+struct AwtMeta {
+    id: String,
+    task: String,
+    branch: String,
+    repo: String,
+    path: String,
+    base: String,
+    agent: Option<String>,
+    created_at: serde_json::Value,
+    last_activity_at: serde_json::Value,
+    dirty_files: u64,
+    ahead: Option<u64>,
+    behind: Option<u64>,
+    merged: Option<bool>,
+    exists: bool,
+    stale_days: u64,
+}
+
+#[derive(Clone, Default)]
+struct WtRow {
+    path: String,
+    repo: String,
+    branch: Option<String>,
+    head: String,
+    detached: bool,
+    locked: bool,
+    prunable: bool,
+    dirty_files: Option<u64>,
+    ahead: Option<u64>,
+    behind: Option<u64>,
+    last_commit_at: Option<u64>,
+    awt: Option<AwtMeta>,
+}
+
+impl WtRow {
+    fn title(&self) -> String {
+        if let Some(m) = &self.awt {
+            return m.task.clone();
+        }
+        self.branch.clone().unwrap_or_else(|| {
+            std::path::Path::new(&self.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.path.clone())
+        })
+    }
+    fn branch_label(&self) -> String {
+        match (&self.branch, self.detached) {
+            (Some(b), _) => b.clone(),
+            (None, true) => format!("(detached {})", &self.head[..self.head.len().min(7)]),
+            (None, false) => "-".into(),
+        }
+    }
     fn badges(&self) -> String {
         let mut tags = Vec::new();
-        if !self.exists {
+        if self.awt.as_ref().is_some_and(|m| !m.exists) {
             tags.push("[実体消失]".into());
         }
-        if self.dirty_files > 0 {
-            tags.push(format!("[未コミット{}]", self.dirty_files));
+        if let Some(n) = self.dirty_files.filter(|n| *n > 0) {
+            tags.push(format!("[未コミット{n}]"));
         }
         match self.ahead {
-            None => tags.push("[未push:追跡なし]".into()),
-            Some(0) => {}
-            Some(n) => tags.push(format!("[未push{n}]")),
+            Some(n) if n > 0 => tags.push(format!("[未push{n}]")),
+            _ => {}
         }
-        if self.merged == Some(true) {
+        if self.awt.as_ref().and_then(|m| m.merged) == Some(true) {
             tags.push("[マージ済み]".into());
         }
-        tags.push(format!("[{}日]", self.stale_days));
+        if self.locked {
+            tags.push("[ロック]".into());
+        }
+        if self.prunable {
+            tags.push("[prunable]".into());
+        }
+        if let Some(m) = &self.awt {
+            tags.push(format!("[{}日]", m.stale_days));
+            tags.push("[awt]".into());
+        }
         tags.join("")
+    }
+    fn last_update(&self) -> String {
+        if let Some(m) = &self.awt {
+            return timestamp(&m.last_activity_at);
+        }
+        match self.last_commit_at {
+            Some(epoch) => timestamp(&serde_json::Value::from(epoch)),
+            None => "-".into(),
+        }
     }
     fn detail(&self) -> String {
         let count = |n: Option<u64>| n.map_or_else(|| "-".into(), |n| n.to_string());
-        format!(
-            "{}  ({})\n{}\nパス  {}\nrepo  {}\nbranch  {}   base  {}\n作成者  {}   作成  {}   最終更新  {}\n未コミット {}   ahead {}   behind {}   マージ {}   実体 {}",
-            self.task,
-            self.id,
+        let mut s = format!(
+            "{}\n{}\nパス  {}\nrepo  {}\nbranch  {}   HEAD  {}\n未コミット {}   ahead {}   behind {}   最終コミット {}",
+            self.title(),
             self.badges(),
             self.path,
             self.repo,
-            self.branch,
-            self.base,
-            self.agent.as_deref().unwrap_or("-"),
-            timestamp(&self.created_at),
-            timestamp(&self.last_activity_at),
-            self.dirty_files,
+            self.branch_label(),
+            &self.head[..self.head.len().min(12)],
+            count(self.dirty_files),
             count(self.ahead),
             count(self.behind),
-            match self.merged {
-                Some(true) => "済",
-                Some(false) => "未",
-                None => "不明",
-            },
-            if self.exists { "あり" } else { "なし" }
-        )
+            self.last_update(),
+        );
+        if let Some(m) = &self.awt {
+            s += &format!(
+                "\nawt管理  id {}   base {}   作成者 {}   作成 {}   マージ {}   実体 {}",
+                m.id,
+                m.base,
+                m.agent.as_deref().unwrap_or("-"),
+                timestamp(&m.created_at),
+                match m.merged {
+                    Some(true) => "済",
+                    Some(false) => "未",
+                    None => "不明",
+                },
+                if m.exists { "あり" } else { "なし" }
+            );
+        }
+        s
     }
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum List {
-    Bare(Vec<Worktree>),
-    Wrapped { worktrees: Vec<Worktree> },
+    Bare(Vec<AwtMeta>),
+    Wrapped { worktrees: Vec<AwtMeta> },
 }
 
-fn parse(bytes: &[u8]) -> Result<Vec<Worktree>> {
-    match serde_json::from_slice(bytes).map_err(|e| {
-        format!(
-            "一覧のJSONが不正です: {e}\n次の一手: awt list --all --json の出力を確認してください"
-        )
-    })? {
+fn parse_awt(bytes: &[u8]) -> Result<Vec<AwtMeta>> {
+    match serde_json::from_slice(bytes).map_err(|e| format!("awt一覧のJSONが不正です: {e}"))?
+    {
         List::Bare(rows) | List::Wrapped { worktrees: rows } => Ok(rows),
     }
 }
@@ -182,6 +239,8 @@ struct Reason {
     next_action: String,
 }
 
+/// Run awt if available. Absence is not an error for listing; callers
+/// decide whether a failure matters (release) or not (metadata overlay).
 fn awt(args: &[&str]) -> Result<Vec<u8>> {
     let setting = std::env::var("AGENT_KANBAN_AWT_CMD").unwrap_or_default();
     let argv = split_command(if setting.trim().is_empty() {
@@ -193,10 +252,11 @@ fn awt(args: &[&str]) -> Result<Vec<u8>> {
     .ok_or(
         "awt コマンドが不正です\n次の一手: AGENT_KANBAN_AWT_CMD のパスと引用符を確認してください",
     )?;
-    let out=Command::new(&argv[0]).args(&argv[1..]).args(args).output().map_err(|e|{
- let what=if e.kind()==std::io::ErrorKind::NotFound{"awt が見つかりません"}else{"awt を起動できません"};
- format!("{what}: {e}\n次の一手: awt をインストールし、PATH または AGENT_KANBAN_AWT_CMD を確認してください")
- })?;
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .args(args)
+        .output()
+        .map_err(|e| format!("awt を起動できません: {e}"))?;
     if let Ok(failure) = serde_json::from_slice::<Failure>(&out.stdout) {
         return Err(format!(
             "{}\n次の一手: {}",
@@ -205,36 +265,248 @@ fn awt(args: &[&str]) -> Result<Vec<u8>> {
     }
     if !out.status.success() {
         return Err(format!(
-            "awt {}: {} {}\n次の一手: awt doctor で状態を確認してください",
+            "awt {}: {} {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr),
-            String::from_utf8_lossy(&out.stdout)
+            String::from_utf8_lossy(&out.stderr).trim(),
+            String::from_utf8_lossy(&out.stdout).trim()
         ));
     }
     Ok(out.stdout)
 }
 
+fn git(dir: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git を起動できません: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Parse `git worktree list --porcelain`. The first entry is the main
+/// checkout; it is returned too so callers can use it as the repo path,
+/// but the tab does not list it as a removable worktree.
+fn parse_porcelain(text: &str) -> Vec<WtRow> {
+    let mut rows = Vec::new();
+    let mut cur: Option<WtRow> = None;
+    for line in text.lines().chain([""]) {
+        if line.is_empty() {
+            if let Some(r) = cur.take() {
+                rows.push(r);
+            }
+            continue;
+        }
+        let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+        match key {
+            "worktree" => {
+                cur = Some(WtRow {
+                    path: value.to_owned(),
+                    ..Default::default()
+                })
+            }
+            "HEAD" => {
+                if let Some(r) = &mut cur {
+                    r.head = value.to_owned();
+                }
+            }
+            "branch" => {
+                if let Some(r) = &mut cur {
+                    r.branch = Some(
+                        value
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(value)
+                            .to_owned(),
+                    );
+                }
+            }
+            "detached" => {
+                if let Some(r) = &mut cur {
+                    r.detached = true;
+                }
+            }
+            "locked" => {
+                if let Some(r) = &mut cur {
+                    r.locked = true;
+                }
+            }
+            "prunable" => {
+                if let Some(r) = &mut cur {
+                    r.prunable = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn normalize(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_owned())
+}
+
+/// Fill in state that standard git can answer for one worktree.
+fn enrich(row: &mut WtRow) {
+    if let Ok(status) = git(&row.path, &["status", "--porcelain"]) {
+        row.dirty_files = Some(status.lines().filter(|l| !l.is_empty()).count() as u64);
+    }
+    if let Ok(counts) = git(
+        &row.path,
+        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    ) {
+        let mut it = counts
+            .split_whitespace()
+            .filter_map(|n| n.parse::<u64>().ok());
+        if let (Some(behind), Some(ahead)) = (it.next(), it.next()) {
+            row.behind = Some(behind);
+            row.ahead = Some(ahead);
+        }
+    }
+    if let Ok(epoch) = git(&row.path, &["log", "-1", "--format=%ct"]) {
+        row.last_commit_at = epoch.trim().parse().ok();
+    }
+}
+
+/// Merge awt metadata onto git rows by path. Awt rows with no matching
+/// git worktree (e.g. the directory vanished) are appended so they stay
+/// visible and releasable through awt.
+fn merge(mut rows: Vec<WtRow>, metas: Vec<AwtMeta>) -> Vec<WtRow> {
+    for meta in metas {
+        let key = normalize(&meta.path);
+        if let Some(row) = rows.iter_mut().find(|r| normalize(&r.path) == key) {
+            // Git state wins where git could answer; awt fills the gaps.
+            row.dirty_files = row.dirty_files.or(Some(meta.dirty_files));
+            row.ahead = row.ahead.or(meta.ahead);
+            row.behind = row.behind.or(meta.behind);
+            row.awt = Some(meta);
+        } else {
+            rows.push(WtRow {
+                path: meta.path.clone(),
+                repo: meta.repo.clone(),
+                branch: Some(meta.branch.clone()),
+                dirty_files: Some(meta.dirty_files),
+                ahead: meta.ahead,
+                behind: meta.behind,
+                awt: Some(meta),
+                ..Default::default()
+            });
+        }
+    }
+    rows
+}
+
+fn remove(row: &WtRow) -> Result<()> {
+    if let Some(meta) = &row.awt {
+        // awt-managed: keep awt's safety checks.
+        if meta.id.trim().is_empty() || meta.id.starts_with('-') {
+            return Err("不正なIDです。awt doctor で状態を確認してください".into());
+        }
+        awt(&["release", &meta.id, "--json"])?;
+        return Ok(());
+    }
+    // Plain git worktree: refuse when dirty, never auto --force.
+    let status = git(&row.path, &["status", "--porcelain"])?;
+    let dirty = status.lines().filter(|l| !l.is_empty()).count();
+    if dirty > 0 {
+        return Err(format!(
+            "未コミットの変更が{dirty}件あるため片付けを中止しました\n次の一手: {} でコミットするか、変更を退避してから再実行してください",
+            row.path
+        ));
+    }
+    git(&row.repo, &["worktree", "remove", &row.path]).map(|_| ())
+}
+
 #[derive(Default)]
 pub struct Tab {
-    rows: Vec<Worktree>,
+    rows: Vec<WtRow>,
+    seeds: Vec<String>,
     state: TableState,
     detail: bool,
     confirm: bool,
     error: Option<String>,
+    note: Option<String>,
 }
 
 impl Tab {
-    pub fn reload(&mut self) {
+    /// `seeds` are directories that may belong to repositories worth
+    /// monitoring (card project paths, cwd). Standard git is the source
+    /// of truth; awt metadata is overlaid when awt is available.
+    pub fn reload(&mut self, seeds: &[String]) {
+        if !seeds.is_empty() {
+            self.seeds = seeds.to_vec();
+        }
         let index = self.state.selected().unwrap_or_default();
         self.detail = false;
         self.confirm = false;
         self.error = None;
-        self.rows = awt(&["list", "--all", "--json"])
-            .and_then(|v| parse(&v))
-            .unwrap_or_else(|e| {
-                self.error = Some(e);
-                vec![]
-            });
+        self.note = None;
+
+        // Awt is optional. Only complain when the user explicitly
+        // configured a command and it failed; plain absence is silent.
+        let metas = match awt(&["list", "--all", "--json"]).and_then(|v| parse_awt(&v)) {
+            Ok(m) => m,
+            Err(e) => {
+                if std::env::var_os("AGENT_KANBAN_AWT_CMD").is_some() {
+                    self.note = Some(format!("awtメタデータ取得失敗（git情報のみ表示）: {e}"));
+                }
+                Vec::new()
+            }
+        };
+
+        // Discover repositories from seeds, plus awt-known repos so
+        // awt-managed worktrees show even without a card pointing there.
+        let mut seeds = self.seeds.clone();
+        seeds.extend(metas.iter().map(|m| m.repo.clone()));
+        let mut seen_repos = Vec::new();
+        let mut rows = Vec::new();
+        let mut seed_errors = Vec::new();
+        for seed in &seeds {
+            let common = match git(
+                seed,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ) {
+                Ok(c) => c.trim().to_owned(),
+                Err(e) => {
+                    seed_errors.push(e);
+                    continue;
+                }
+            };
+            if seen_repos.contains(&common) {
+                continue;
+            }
+            seen_repos.push(common);
+            match git(seed, &["worktree", "list", "--porcelain"]) {
+                Ok(text) => {
+                    let mut found = parse_porcelain(&text);
+                    if found.is_empty() {
+                        continue;
+                    }
+                    let main = found.remove(0); // main checkout: not listed
+                    for mut row in found {
+                        row.repo = main.path.clone();
+                        enrich(&mut row);
+                        rows.push(row);
+                    }
+                }
+                Err(e) => seed_errors.push(e),
+            }
+        }
+        self.rows = merge(rows, metas);
+        if self.rows.is_empty() && !seed_errors.is_empty() {
+            self.error = Some(format!(
+                "対象リポジトリが見つかりません\n{}",
+                seed_errors[0]
+            ));
+        }
         self.state
             .select(self.rows.len().checked_sub(1).map(|last| last.min(index)));
     }
@@ -247,13 +519,9 @@ impl Tab {
                 Char('y') => {
                     self.confirm = false;
                     if let Some(i) = self.state.selected() {
-                        if self.rows[i].id.trim().is_empty() || self.rows[i].id.starts_with('-') {
-                            self.error =
-                                Some("不正なIDです。awt doctor で状態を確認してください".into());
-                            return false;
-                        }
-                        match awt(&["release", &self.rows[i].id, "--json"]) {
-                            Ok(_) => self.reload(),
+                        let row = self.rows[i].clone();
+                        match remove(&row) {
+                            Ok(()) => self.reload(&[]),
                             Err(e) => self.error = Some(e),
                         }
                     }
@@ -267,7 +535,7 @@ impl Tab {
         match key {
             Esc if self.detail => self.detail = false,
             Esc | Char('q') => return true,
-            Char('r') => self.reload(),
+            Char('r') => self.reload(&[]),
             _ if self.rows.is_empty() => {}
             Char('d') => self.confirm = true,
             Enter | Char('o') => self.detail = true,
@@ -288,8 +556,9 @@ impl Tab {
         } else {
             " j/k ↑↓ 選択  Enter 詳細  o パス"
         };
+        let note = self.note.as_deref().unwrap_or_default();
         f.render_widget(
-            Paragraph::new(format!("{hint}  d 片付け  r 再読込  q カンバン")).cyan(),
+            Paragraph::new(format!("{hint}  d 片付け  r 再読込  q カンバン {note}")).cyan(),
             footer,
         );
         let selected = self.state.selected().map(|i| &self.rows[i]);
@@ -298,7 +567,7 @@ impl Tab {
                 Paragraph::new(err.as_str())
                     .red()
                     .wrap(Wrap { trim: false })
-                    .block(Block::bordered().title(" awt エラー  r 再読込 / q カンバン ")),
+                    .block(Block::bordered().title(" エラー  r 再読込 / q カンバン ")),
                 body,
             );
         } else if let Some(row) = selected {
@@ -312,11 +581,14 @@ impl Tab {
             } else {
                 let rows = self.rows.iter().map(|w| {
                     Row::new([
-                        w.task.clone(),
-                        w.branch.clone(),
+                        w.title(),
+                        w.branch_label(),
                         w.badges(),
-                        w.agent.clone().unwrap_or_else(|| "-".into()),
-                        timestamp(&w.last_activity_at),
+                        w.awt
+                            .as_ref()
+                            .and_then(|m| m.agent.clone())
+                            .unwrap_or_else(|| "-".into()),
+                        w.last_update(),
                     ])
                 });
                 let table = Table::new(rows, [Fill(2), Fill(2), Fill(5), Length(10), Length(20)])
@@ -328,13 +600,19 @@ impl Tab {
             if self.confirm {
                 let [_, dialog, _] = Layout::vertical([Fill(1), Length(8), Fill(1)]).areas(body);
                 f.render_widget(Clear, dialog);
+                let how = if row.awt.is_some() {
+                    "awt release で片付けます"
+                } else {
+                    "git worktree remove で片付けます（未コミットがあれば中止）"
+                };
                 f.render_widget(
                     Paragraph::new(format!(
-                        "{}  ({})\n{}\n{}",
-                        row.task,
-                        row.id,
+                        "{}  {}\n{}\n{}\n{}",
+                        row.title(),
+                        row.branch_label(),
                         row.path,
-                        row.badges()
+                        row.badges(),
+                        how
                     ))
                     .wrap(Wrap { trim: false })
                     .block(Block::bordered().title(" 片付けますか？ y 実行 / n・Esc 中止 "))
@@ -343,7 +621,7 @@ impl Tab {
                 );
             }
         } else {
-            f.render_widget(Paragraph::new(" 管理中の worktree はありません"), body);
+            f.render_widget(Paragraph::new(" worktree はありません"), body);
         }
     }
 }
@@ -352,29 +630,50 @@ impl Tab {
 mod tests {
     use super::*;
     const DATA: &str = r#"[{"id":"wt1","task":"テスト","repo":"/repo","path":"/repo/wt1","agent":null,"branch":"feature","base":"main","created_at":123,"last_activity_at":"2026-12-19","dirty_files":2,"ahead":null,"behind":null,"merged":null,"exists":false,"stale_days":5}]"#;
+    const PORCELAIN: &str = "worktree /repo\nHEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbranch refs/heads/main\n\nworktree /repo/wt1\nHEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nbranch refs/heads/feature\n\nworktree /repo/wt2\nHEAD cccccccccccccccccccccccccccccccccccccccc\ndetached\nlocked reason\n";
+
     #[test]
-    fn list_shapes_and_badges() {
-        for json in [DATA.to_owned(), format!(r#"{{"worktrees":{DATA}}}"#)] {
-            let mut w = parse(json.as_bytes()).unwrap().pop().unwrap();
-            assert_eq!(w.badges(), "[実体消失][未コミット2][未push:追跡なし][5日]");
-            w.exists = true;
-            w.dirty_files = 0;
-            w.ahead = Some(3);
-            w.merged = Some(true);
-            assert_eq!(w.badges(), "[未push3][マージ済み][5日]");
-            w.ahead = Some(0);
-            assert_eq!(w.badges(), "[マージ済み][5日]");
-        }
-        assert!(parse(b"[{}]").is_err());
+    fn porcelain_parse() {
+        let rows = parse_porcelain(PORCELAIN);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].branch.as_deref(), Some("main"));
+        assert_eq!(rows[1].path, "/repo/wt1");
+        assert_eq!(rows[1].branch.as_deref(), Some("feature"));
+        assert!(rows[2].detached && rows[2].locked);
+        assert_eq!(rows[2].branch_label(), "(detached ccccccc)");
     }
+
+    #[test]
+    fn awt_overlay_and_git_only_rows() {
+        for json in [DATA.to_owned(), format!(r#"{{"worktrees":{DATA}}}"#)] {
+            let metas = parse_awt(json.as_bytes()).unwrap();
+            let mut git_rows = parse_porcelain(PORCELAIN);
+            git_rows.remove(0);
+            git_rows[0].dirty_files = Some(1); // git wins over awt's 2
+            let rows = merge(git_rows, metas);
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].title(), "テスト");
+            assert_eq!(rows[0].badges(), "[実体消失][未コミット1][5日][awt]");
+            // Git-only row stands on its own without awt.
+            assert!(rows[1].awt.is_none());
+            assert_eq!(rows[1].badges(), "[ロック]");
+        }
+        assert!(parse_awt(b"[{}]").is_err());
+        // Awt row with no git counterpart is appended, not dropped.
+        let rows = merge(vec![], parse_awt(DATA.as_bytes()).unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title(), "テスト");
+    }
+
     #[test]
     fn confirm_locks_selection_and_can_cancel() {
         use KeyCode::*;
+        let mut git_rows = parse_porcelain(PORCELAIN);
+        git_rows.remove(0);
         let mut tab = super::Tab {
-            rows: parse(DATA.as_bytes()).unwrap(),
+            rows: git_rows,
             ..Default::default()
         };
-        tab.rows.extend(parse(DATA.as_bytes()).unwrap());
         tab.state.select(Some(0));
         tab.key(Down);
         tab.key(Enter);

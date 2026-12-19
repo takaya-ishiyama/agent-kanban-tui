@@ -115,7 +115,9 @@ cargo fmt --all -- --check
 
 ## worktree タブ
 
-ボードで `w` を押すと `awt list --all --json` で全リポジトリの一覧を取得します。awt は任意です。環境変数 `AGENT_KANBAN_AWT_CMD` で実行パスと固定引数を指定できます（例 `export AGENT_KANBAN_AWT_CMD='"/opt/my tools/awt"'`）。
+ボードで `w` を押すと worktree タブを開きます。一覧の基本情報源は標準 git で、カードのプロジェクトパス（とカレントディレクトリ）を種に `git worktree list --porcelain` を読み、未コミット数・ahead/behind・最終コミットも git から取得します。awt は任意で、使える場合だけ `awt list --all --json` のメタデータ（タスク名・作成者・放置日数・マージ済み等）をパスで突き合わせて上乗せ表示します。awt が無くても一覧・詳細・片付けは成立します。環境変数 `AGENT_KANBAN_AWT_CMD` で awt の実行パスと固定引数を指定できます（例 `export AGENT_KANBAN_AWT_CMD='"/opt/my tools/awt"'`）。
+
+- 片付け（`d` → `y`）は、awt 管理下なら `awt release`（安全チェック付き）、それ以外は `git worktree remove` を使います。未コミットの変更がある場合は理由を表示して中止し、`--force` は自動で付けません。メインの作業ツリーは一覧に出ません。
 
 - `j/k`・上下キーで選択、`Enter` または `o` でパスを含む詳細、`Esc` で一覧に戻ります。
 - `d` の後に `y` で片付けを実行します。強制削除は行いません。`n` または `Esc` で中止できます。

@@ -204,7 +204,20 @@ impl App {
             Mode::Board => match key {
                 Char('w') => {
                     self.mode = Mode::Worktree;
-                    self.trees.reload();
+                    // Standard git is the tab's source of truth; seed it
+                    // with the cards' project paths (and cwd).
+                    let mut seeds: Vec<String> = b
+                        .store
+                        .sessions
+                        .iter()
+                        .flat_map(|s| {
+                            std::iter::once(s.project_path.clone()).chain(s.worktree_path.clone())
+                        })
+                        .collect();
+                    if let Ok(cwd) = std::env::current_dir() {
+                        seeds.push(cwd.to_string_lossy().into_owned());
+                    }
+                    self.trees.reload(&seeds);
                 }
                 Char('q') => return Ok(true),
                 Char('h') | Left => b.move_col(-1),
