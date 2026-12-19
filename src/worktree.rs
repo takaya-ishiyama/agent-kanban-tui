@@ -414,13 +414,50 @@ fn remove(row: &WtRow) -> Result<()> {
         return Ok(());
     }
     // Plain git worktree: refuse when dirty, never auto --force.
-    let status = git(&row.path, &["status", "--porcelain"])?;
-    let dirty = status.lines().filter(|l| !l.is_empty()).count();
-    if dirty > 0 {
-        return Err(format!(
-            "未コミットの変更が{dirty}件あるため片付けを中止しました\n次の一手: {} でコミットするか、変更を退避してから再実行してください",
-            row.path
-        ));
+    // A vanished directory (prunable) has nothing to check; let
+    // `git worktree remove` clear the registration (it still refuses
+    // locked worktrees with its own message).
+    if std::path::Path::new(&row.path).exists() {
+        let status = git(&row.path, &["status", "--porcelain"])?;
+        let dirty = status.lines().filter(|l| !l.is_empty()).count();
+        if dirty > 0 {
+            return Err(format!(
+                "未コミットの変更が{dirty}件あるため片付けを中止しました\n次の一手: {} でコミットするか、変更を退避してから再実行してください",
+                row.path
+            ));
+        }
+    }
+    // A detached HEAD keeps its commits only through this worktree:
+    // removing it would strand commits no branch or tag reaches.
+    // Branch worktrees are safe either way, the branch ref remains.
+    if row.detached && !row.head.is_empty() {
+        let refs = git(
+            &row.repo,
+            &[
+                "for-each-ref",
+                "--contains",
+                &row.head,
+                "--format=%(refname)",
+            ],
+        )?;
+        if refs.trim().is_empty() {
+            // A vanished directory cannot be switched in; branch the
+            // stranded HEAD from the main checkout instead.
+            let next = if std::path::Path::new(&row.path).exists() {
+                format!(
+                    "{} でブランチを作ってから再実行してください（git switch -c <名前>）",
+                    row.path
+                )
+            } else {
+                format!(
+                    "{} で git branch <名前> {} としてから再実行してください",
+                    row.repo, row.head
+                )
+            };
+            return Err(format!(
+                "detached HEAD のコミットがどのブランチ・タグからも辿れないため片付けを中止しました\n次の一手: {next}"
+            ));
+        }
     }
     git(&row.repo, &["worktree", "remove", &row.path]).map(|_| ())
 }
@@ -687,6 +724,70 @@ mod tests {
         assert!(!tab.key(Esc));
         assert!(tab.key(Esc));
     }
+    fn temp_repo(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-kanban-wt-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo_s = repo.to_string_lossy().into_owned();
+        git(&repo_s, &["init", "-q", "-b", "main"]).unwrap();
+        git(&repo_s, &["config", "user.email", "t@t"]).unwrap();
+        git(&repo_s, &["config", "user.name", "t"]).unwrap();
+        std::fs::write(repo.join("f"), "a\n").unwrap();
+        git(&repo_s, &["add", "f"]).unwrap();
+        git(&repo_s, &["commit", "-qm", "init"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn remove_refuses_stranded_detached_head() {
+        let dir = temp_repo("detached");
+        let repo = dir.join("repo").to_string_lossy().into_owned();
+        let wt = dir.join("det").to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", "--detach", &wt, "HEAD"]).unwrap();
+        std::fs::write(dir.join("det/f"), "b\n").unwrap();
+        git(&wt, &["commit", "-qam", "detached work"]).unwrap();
+        let head = git(&wt, &["rev-parse", "HEAD"]).unwrap().trim().to_owned();
+        let row = WtRow {
+            path: wt.clone(),
+            repo: repo.clone(),
+            head: head.clone(),
+            detached: true,
+            ..Default::default()
+        };
+        // Clean but unreachable from any ref: refuse, keep the worktree.
+        assert!(remove(&row).is_err());
+        assert!(std::path::Path::new(&wt).exists());
+        // Once a branch reaches the commit, removal is safe.
+        git(&repo, &["branch", "rescued", &head]).unwrap();
+        remove(&row).unwrap();
+        assert!(!std::path::Path::new(&wt).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_clears_vanished_worktree() {
+        let dir = temp_repo("prunable");
+        let repo = dir.join("repo").to_string_lossy().into_owned();
+        let wt = dir.join("gone").to_string_lossy().into_owned();
+        git(&repo, &["worktree", "add", "-q", &wt, "-b", "gone-branch"]).unwrap();
+        std::fs::remove_dir_all(&wt).unwrap();
+        let row = WtRow {
+            path: wt,
+            repo: repo.clone(),
+            branch: Some("gone-branch".into()),
+            prunable: true,
+            ..Default::default()
+        };
+        remove(&row).unwrap();
+        let list = git(&repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!list.contains("gone-branch"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn quoted_command() {
         assert_eq!(
