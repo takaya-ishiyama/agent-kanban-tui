@@ -1,4 +1,5 @@
 mod ui;
+mod worktree;
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 #[derive(PartialEq)]
 enum Mode {
     Board,
+    Worktree,
     Help,
     Search,
     Form(Option<usize>),
@@ -22,6 +24,7 @@ enum Mode {
 
 struct App {
     board: Board,
+    trees: worktree::Tab,
     mode: Mode,
     fields: [String; 3],
     field: usize,
@@ -40,6 +43,7 @@ impl App {
         board.reset_view();
         Self {
             board,
+            trees: Default::default(),
             mode: Mode::Board,
             fields: Default::default(),
             field: 0,
@@ -93,6 +97,11 @@ impl App {
         self.drag = None;
         let b = &mut self.board;
         match self.mode {
+            Mode::Worktree => {
+                if self.trees.key(key) {
+                    self.mode = Mode::Board;
+                }
+            }
             Mode::Help => self.mode = Mode::Board,
             Mode::Search => {
                 match key {
@@ -193,6 +202,10 @@ impl App {
                 _ => {}
             },
             Mode::Board => match key {
+                Char('w') => {
+                    self.mode = Mode::Worktree;
+                    self.trees.reload();
+                }
                 Char('q') => return Ok(true),
                 Char('h') | Left => b.move_col(-1),
                 Char('l') | Right | Tab => b.move_col(1),
