@@ -16,6 +16,21 @@ fn classify(agent: Agent, log: &str) -> (Option<Reason>, bool) {
     for line in log.lines().rev().take(15).map(str::trim) {
         let lower = line.to_ascii_lowercase();
         busy |= lower.contains("working (") || lower.contains("esc to interrupt");
+        // Blocking startup/approval prompts (e.g. Codex folder trust) do not
+        // end with "?" on the last line, so scan the whole tail for them.
+        if !busy
+            && [
+                "trust this folder",
+                "trust and continue",
+                "enter continue",
+                "do you want to proceed",
+                "press enter to continue",
+            ]
+            .iter()
+            .any(|p| lower.contains(p))
+        {
+            reason = reason.or(Some(Reason::Waiting));
+        }
         if checked_response {
             continue;
         }
@@ -141,6 +156,12 @@ mod tests {
         assert_eq!(
             classify(Agent::Codex, "Error: failed\nAsk Codex to do anything").0,
             Some(Reason::Error)
+        );
+        // Codex folder-trust prompt on first launch in a new directory.
+        let trust = "  Folder access\n  Trust this folder? Codex can read, edit, and run files here.\n\u{203a} 1. Trust and continue\n  2. Back to Agent Command Center\n  enter continue \u{b7} esc back \u{b7} ^c quit";
+        assert_eq!(
+            classify(Agent::Codex, trust),
+            (Some(Reason::Waiting), false)
         );
     }
 }
