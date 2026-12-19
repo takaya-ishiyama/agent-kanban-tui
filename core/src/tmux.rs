@@ -34,7 +34,7 @@ fn cmd() -> Command {
     c
 }
 
-pub(crate) fn start(s: &Session, argv: &[&str]) -> Result<()> {
+pub(crate) fn start(s: &Session, argv: &[String]) -> Result<()> {
     // Multiple argv entries avoid tmux's single-command shell evaluation.
     run(cmd()
         .args([

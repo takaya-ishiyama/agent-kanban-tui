@@ -67,6 +67,7 @@ impl App {
         if let Some(i) = selected {
             self.board.focus(i);
         }
+        self.board.keep_focus();
         if let Mode::Detail(i) = self.mode {
             let s = &mut self.board.store.sessions[i];
             if s.started && !s.sample && !matches!(s.status, Status::Running | Status::Attention) {
@@ -80,6 +81,7 @@ impl App {
         self.board.store.sessions[i].transition(status)?;
         self.dirty = true;
         self.board.focus(i);
+        self.board.keep_focus();
         self.mode = Mode::Board;
         self.flush()
     }
@@ -192,8 +194,8 @@ impl App {
             },
             Mode::Board => match key {
                 Char('q') => return Ok(true),
-                Char('h') | Left => b.col = (b.col + 4) % 5,
-                Char('l') | Right | Tab => b.col = (b.col + 1) % 5,
+                Char('h') | Left => b.move_col(-1),
+                Char('l') | Right | Tab => b.move_col(1),
                 Char('k') | Up => b.row[b.col] = b.row[b.col].saturating_sub(1),
                 Char('j') | Down => b.row[b.col] += 1,
                 Char('?') => self.mode = Mode::Help,
@@ -222,6 +224,8 @@ impl App {
                     if let Some(i) = b.selected() {
                         self.mode = Mode::Detail(i);
                         self.tick()?;
+                    } else {
+                        self.notice = "選択できるカードがありません".into();
                     }
                 }
                 _ => {}
@@ -253,7 +257,8 @@ impl App {
                 }
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                if let Some(c) = target {
+                // Scrolling an empty column must not strand focus there.
+                if let Some(c) = target.filter(|&c| !self.board.cards(c).is_empty()) {
                     let b = &mut self.board;
                     b.col = c;
                     let delta = if m.kind == MouseEventKind::ScrollDown {
@@ -363,5 +368,45 @@ mod tests {
             app.key(key).unwrap();
         }
         assert_eq!(app.board.selected(), Some(4));
+    }
+
+    #[test]
+    fn empty_columns_are_skipped_but_still_receive_cards() {
+        use KeyCode::{Char, Enter, Tab};
+        let path = std::env::temp_dir().join(format!("kanban-nav-{}", std::process::id()));
+        let mut store = Store {
+            path: path.clone(),
+            sessions: vec![
+                kanban::Session::new("a".into(), "/p".into(), "t".into(), Agent::Codex),
+                kanban::Session::new("b".into(), "/p".into(), "t".into(), Agent::Codex),
+            ],
+        };
+        store.sessions[1].status = Status::Done;
+        let mut app = App::new(store);
+        // l / Tab jump over the three empty middle columns, then wrap.
+        app.key(Char('l')).unwrap();
+        assert_eq!(app.board.col, 4);
+        app.key(Tab).unwrap();
+        assert_eq!(app.board.col, 0);
+        app.key(Char('h')).unwrap();
+        assert_eq!(app.board.col, 4);
+        app.key(Char('h')).unwrap();
+        assert_eq!(app.board.col, 0);
+        // Enter always opens a card from a focused column.
+        app.key(Enter).unwrap();
+        assert!(matches!(app.mode, Mode::Detail(0)));
+        // Moving into an empty column (detail key 3 = 要対応) still works,
+        // and focus follows the card there.
+        app.key(Char('3')).unwrap();
+        assert_eq!(app.board.store.sessions[0].status, Status::Attention);
+        assert_eq!(app.board.col, 2);
+        assert_eq!(app.board.selected(), Some(0));
+        // Archiving that card empties the column; focus is pulled back to
+        // a column with cards instead of stranding on the empty one.
+        app.key(Enter).unwrap();
+        app.key(Char('a')).unwrap();
+        assert_eq!(app.board.col, 4);
+        assert_eq!(app.board.selected(), Some(1));
+        std::fs::remove_file(path).unwrap();
     }
 }

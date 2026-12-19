@@ -7,14 +7,99 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn launch_args<'a>(s: &'a Session, fresh_id: &'a str) -> Vec<&'a str> {
-    let exe = s.agent.executable();
-    match (s.agent, s.agent_session_id.as_deref()) {
-        (Agent::Claude, None) => vec![exe, "--session-id", fresh_id, &s.instruction],
-        (Agent::Claude, Some(id)) => vec![exe, "--resume", id],
-        (Agent::Codex, Some(id)) => vec![exe, "resume", id],
-        _ => vec![exe, &s.instruction],
+/// Split an override command into argv words, shell-style: whitespace
+/// separates words, single quotes are literal, double quotes and backslash
+/// escape the next character. Nothing is evaluated or expanded; the words
+/// are handed to tmux as separate argv entries, so quoting here can never
+/// turn into shell syntax. Returns None on an unterminated quote or a
+/// trailing backslash.
+fn split_command(value: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            n @ ('"' | '\\' | '$' | '`') => word.push(n),
+                            n => {
+                                word.push('\\');
+                                word.push(n);
+                            }
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                word.push(chars.next()?);
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
     }
+    if started {
+        args.push(word);
+    }
+    Some(args)
+}
+
+/// The argv prefix for an agent: the override from its environment variable
+/// (a path, optionally quoted, plus any fixed arguments), or the bare
+/// executable name resolved through PATH when unset or blank.
+fn agent_command(agent: Agent, override_value: Option<&str>) -> Result<Vec<String>> {
+    let Some(value) = override_value.filter(|v| !v.trim().is_empty()) else {
+        return Ok(vec![agent.executable().to_owned()]);
+    };
+    let args = split_command(value)
+        .ok_or_else(|| format!("{} の引用符が閉じていません", agent.command_env()))?;
+    if args.first().is_none_or(|first| first.is_empty()) {
+        return Err(format!("{} にコマンドがありません", agent.command_env()));
+    }
+    Ok(args)
+}
+
+fn launch_args(s: &Session, fresh_id: &str, override_value: Option<&str>) -> Result<Vec<String>> {
+    let mut args = agent_command(s.agent, override_value)?;
+    // The instruction / resume id is always one final argv entry, never
+    // spliced into the override text, so it cannot be read as shell syntax
+    // or as extra flags for the agent.
+    match (s.agent, s.agent_session_id.as_deref()) {
+        (Agent::Claude, None) => {
+            args.extend([
+                "--session-id".into(),
+                fresh_id.into(),
+                s.instruction.clone(),
+            ]);
+        }
+        (Agent::Claude, Some(id)) => args.extend(["--resume".into(), id.into()]),
+        (Agent::Codex, Some(id)) => args.extend(["resume".into(), id.into()]),
+        _ => args.push(s.instruction.clone()),
+    }
+    Ok(args)
 }
 
 impl Session {
@@ -24,7 +109,7 @@ impl Session {
 
     pub(super) fn launch(
         &mut self,
-        start: impl FnOnce(&Session, &[&str]) -> Result<()>,
+        start: impl FnOnce(&Session, &[String]) -> Result<()>,
     ) -> Result<()> {
         let mut fresh_id = None;
         let mut baseline = None;
@@ -39,11 +124,19 @@ impl Session {
                 Agent::Muse => {}
             }
         }
-        // Commit launch state only once tmux has accepted the command.
-        start(
+        let override_value = match std::env::var_os(self.agent.command_env()) {
+            None => None,
+            Some(value) => Some(value.into_string().map_err(|_| {
+                format!("{} は UTF-8 で指定してください", self.agent.command_env())
+            })?),
+        };
+        let args = launch_args(
             self,
-            &launch_args(self, fresh_id.as_deref().unwrap_or_default()),
+            fresh_id.as_deref().unwrap_or_default(),
+            override_value.as_deref(),
         )?;
+        // Commit launch state only once tmux has accepted the command.
+        start(self, &args)?;
         if fresh_id.is_some() {
             self.agent_session_id = fresh_id;
         }
@@ -174,16 +267,73 @@ mod tests {
     fn launch_commands() {
         let mut s = card(Agent::Claude);
         assert_eq!(
-            launch_args(&s, "fresh"),
+            launch_args(&s, "fresh", None).unwrap(),
             ["claude", "--session-id", "fresh", "do this"]
         );
         s.agent_session_id = Some("saved".into());
-        assert_eq!(launch_args(&s, ""), ["claude", "--resume", "saved"]);
+        assert_eq!(
+            launch_args(&s, "", None).unwrap(),
+            ["claude", "--resume", "saved"]
+        );
         s.agent = Agent::Codex;
-        assert_eq!(launch_args(&s, ""), ["codex", "resume", "saved"]);
+        assert_eq!(
+            launch_args(&s, "", None).unwrap(),
+            ["codex", "resume", "saved"]
+        );
         s.agent_session_id = None;
-        assert_eq!(launch_args(&s, ""), ["codex", "do this"]);
-        assert_eq!(launch_args(&card(Agent::Muse), ""), ["muse", "do this"]);
+        assert_eq!(launch_args(&s, "", None).unwrap(), ["codex", "do this"]);
+        assert_eq!(
+            launch_args(&card(Agent::Muse), "", None).unwrap(),
+            ["muse", "do this"]
+        );
+        // A blank override keeps the PATH default.
+        assert_eq!(
+            launch_args(&s, "", Some("  ")).unwrap(),
+            ["codex", "do this"]
+        );
+    }
+
+    #[test]
+    fn launch_command_override() {
+        // Quoted path with spaces plus fixed arguments; the instruction,
+        // shell metacharacters and all, stays a single final argument.
+        let mut s = card(Agent::Codex);
+        s.instruction = "do $(echo hi) ; \"quoted\"".into();
+        assert_eq!(
+            launch_args(&s, "", Some("'/opt/my tools/codex' -c model=x")).unwrap(),
+            [
+                "/opt/my tools/codex",
+                "-c",
+                "model=x",
+                "do $(echo hi) ; \"quoted\""
+            ]
+        );
+        // Resume appends after the override words too.
+        s.agent_session_id = Some("saved id".into());
+        assert_eq!(
+            launch_args(&s, "", Some(r"/opt/my\ tools/codex")).unwrap(),
+            ["/opt/my tools/codex", "resume", "saved id"]
+        );
+        let mut s = card(Agent::Claude);
+        s.agent_session_id = Some("saved".into());
+        assert_eq!(
+            launch_args(&s, "", Some("\"/opt/my tools/claude\" --flag")).unwrap(),
+            ["/opt/my tools/claude", "--flag", "--resume", "saved"]
+        );
+        s.agent_session_id = None;
+        assert_eq!(
+            launch_args(&s, "fresh", Some("/opt/claude")).unwrap(),
+            ["/opt/claude", "--session-id", "fresh", "do this"]
+        );
+        assert_eq!(
+            launch_args(&card(Agent::Muse), "", Some("/opt/muse --flag")).unwrap(),
+            ["/opt/muse", "--flag", "do this"]
+        );
+        // Broken overrides are errors, not a silent PATH fallback.
+        let err = launch_args(&s, "fresh", Some("'/opt/claude")).unwrap_err();
+        assert!(err.contains("AGENT_KANBAN_CLAUDE_CMD"), "{err}");
+        assert!(launch_args(&s, "fresh", Some("''")).is_err());
+        assert!(launch_args(&s, "fresh", Some("/opt/claude\\")).is_err());
     }
 
     #[test]

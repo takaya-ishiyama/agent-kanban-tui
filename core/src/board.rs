@@ -57,6 +57,28 @@ impl Board {
         self.cards(self.col).get(self.row[self.col]).copied()
     }
 
+    /// Move column focus one step, skipping columns with no visible
+    /// cards, so focus never lands where Enter would open nothing.
+    /// Stays put when every column is empty. Moving a card into an
+    /// empty column is unaffected: that goes through the detail keys
+    /// (1-5) or mouse drag, not through focus.
+    pub fn move_col(&mut self, delta: isize) {
+        let nonempty = std::array::from_fn(|c| !self.cards(c).is_empty());
+        self.col = next_nonempty_col(self.col, delta, nonempty);
+    }
+
+    /// Pull focus back to a column with cards after the focused column
+    /// emptied out (its last card archived, moved away under a filter,
+    /// or auto-moved by the monitor). No-op while focus is on a card or
+    /// when the whole board is empty.
+    pub fn keep_focus(&mut self) {
+        if self.cards(self.col).is_empty()
+            && let Some(col) = (0..5).find(|&c| !self.cards(c).is_empty())
+        {
+            self.col = col;
+        }
+    }
+
     pub fn focus(&mut self, index: usize) {
         for col in 0..5 {
             if let Some(row) = self.cards(col).iter().position(|&i| i == index) {
@@ -97,6 +119,19 @@ impl Board {
     }
 }
 
+/// The next column with cards when stepping `delta` (+1 / -1) from
+/// `col`, wrapping around and skipping empty columns. Returns `col`
+/// itself when no other column has cards (including all-empty).
+pub fn next_nonempty_col(col: usize, delta: isize, nonempty: [bool; 5]) -> usize {
+    for step in 1..=5 {
+        let next = (col as isize + delta * step).rem_euclid(5) as usize;
+        if nonempty[next] {
+            return next;
+        }
+    }
+    col
+}
+
 pub fn links(s: &Session) -> String {
     format!(
         "{} {}",
@@ -131,5 +166,55 @@ mod tests {
         board.reset_view();
         assert_eq!(board.col, 1);
         assert_eq!(board.selected(), Some(i));
+    }
+
+    #[test]
+    fn column_focus_skips_empty_columns() {
+        // Pure stepping: skip empties, wrap, stay when nothing to move to.
+        let nonempty = [true, false, false, true, false];
+        assert_eq!(next_nonempty_col(0, 1, nonempty), 3);
+        assert_eq!(next_nonempty_col(3, 1, nonempty), 0);
+        assert_eq!(next_nonempty_col(0, -1, nonempty), 3);
+        assert_eq!(next_nonempty_col(3, -1, nonempty), 0);
+        // Starting from an empty column still finds the next card.
+        assert_eq!(next_nonempty_col(1, 1, nonempty), 3);
+        assert_eq!(next_nonempty_col(2, -1, nonempty), 0);
+        // One nonempty column, or none: focus stays.
+        assert_eq!(
+            next_nonempty_col(2, 1, [false, false, true, false, false]),
+            2
+        );
+        assert_eq!(next_nonempty_col(2, -1, [false; 5]), 2);
+
+        // On a real board, emptiness follows the search/filter view.
+        let mut store = Store {
+            path: Default::default(),
+            sessions: vec![
+                Session::new("a".into(), "/p".into(), "t".into(), Agent::Codex),
+                Session::new("b".into(), "/p".into(), "t".into(), Agent::Codex),
+            ],
+        };
+        store.sessions[1].status = Status::Done;
+        let mut board = Board::new(store);
+        board.move_col(1);
+        assert_eq!(board.col, 4);
+        assert_eq!(board.selected(), Some(1));
+        board.move_col(1);
+        assert_eq!(board.col, 0);
+        board.move_col(-1);
+        assert_eq!(board.col, 4);
+        // A query matching only the Todo card makes Done count as empty.
+        board.query = "a".into();
+        board.move_col(1);
+        assert_eq!(board.col, 0);
+        assert_eq!(board.selected(), Some(0));
+        // keep_focus rescues focus left on an emptied column.
+        board.query.clear();
+        board.col = 2;
+        board.keep_focus();
+        assert_eq!(board.col, 0);
+        board.col = 4;
+        board.keep_focus();
+        assert_eq!(board.col, 4);
     }
 }

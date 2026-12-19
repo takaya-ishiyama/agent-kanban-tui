@@ -14,7 +14,7 @@ const MUTED: Color = Color::Rgb(160, 173, 195);
 const KEYS: &str =
     " hjkl/矢印 選択  Tab 次列  Enter 詳細  n 追加  f 絞込  / 検索  r 再読込  ? ヘルプ  q 終了";
 const HELP: &str = "
-  h/l ←/→ 列移動    j/k ↑/↓ カード移動    Tab 次列
+  h/l ←/→ 列移動（空の列は飛ばす）    j/k ↑/↓ カード移動    Tab 次列
   Enter 詳細    n 追加    r JSON再読込    q 終了
   f すべて → 要対応 → 実行中 → レビュー可
   / 検索    Enter 確定    Esc 解除
