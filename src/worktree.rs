@@ -87,6 +87,23 @@ fn timestamp(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => "-".into(),
         serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => match n.as_u64() {
+            // epoch秒は相対表示にする
+            Some(epoch) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let diff = now.saturating_sub(epoch);
+                match diff {
+                    0..=59 => "たった今".into(),
+                    60..=3599 => format!("{}分前", diff / 60),
+                    3600..=86399 => format!("{}時間前", diff / 3600),
+                    _ => format!("{}日前", diff / 86400),
+                }
+            }
+            None => n.to_string(),
+        },
         v => v.to_string(),
     }
 }
