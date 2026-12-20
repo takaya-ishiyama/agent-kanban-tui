@@ -170,6 +170,15 @@ impl App {
                 _ => {}
             },
             Mode::Detail(i) => match key {
+                Char('e')
+                    if b.store.sessions[i].status == Status::Todo
+                        && b.store.sessions[i].started
+                        && !b.store.sessions[i].sample =>
+                {
+                    self.notice =
+                        "起動済みのため編集できません。指示の変更は追加指示（i）で送ってください"
+                            .into();
+                }
                 Char('e') if b.store.sessions[i].status == Status::Todo => {
                     let s = &b.store.sessions[i];
                     self.fields = [
@@ -376,6 +385,33 @@ mod tests {
         assert!(matches!(app.mode, Mode::Instruction(0)));
         app.key(Esc).unwrap();
         assert!(matches!(app.mode, Mode::Detail(0)));
+    }
+
+    #[test]
+    fn started_card_cannot_go_back_to_todo_or_edit() {
+        use KeyCode::Char;
+        let mut store = Store {
+            path: Default::default(),
+            sessions: vec![kanban::Session::new(
+                "a".into(),
+                "/p".into(),
+                "t".into(),
+                Agent::Codex,
+            )],
+        };
+        store.sessions[0].started = true;
+        store.sessions[0].status = Status::Running;
+        let mut app = App::new(store);
+        app.mode = Mode::Detail(0);
+        // 詳細の 1（未着手）は拒否され、状態は変わらない。
+        let err = app.key(Char('1')).unwrap_err();
+        assert!(err.contains("未着手には戻せません"), "{err}");
+        assert_eq!(app.board.store.sessions[0].status, Status::Running);
+        // 旧データ等で未着手にいる起動済みは e で理由が出て編集に入らない。
+        app.board.store.sessions[0].status = Status::Todo;
+        app.key(Char('e')).unwrap();
+        assert!(matches!(app.mode, Mode::Detail(0)));
+        assert!(app.notice.contains("起動済みのため編集できません"));
     }
 
     #[test]
