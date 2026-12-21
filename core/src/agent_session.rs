@@ -387,10 +387,7 @@ mod tests {
         s.codex_baseline = Some(Baseline::new(root.clone()));
         let mut other = card(Agent::Codex);
         other.agent_session_id = Some("used".into());
-        let mut store = Store {
-            path: root.join("sessions.json"),
-            sessions: vec![s, other],
-        };
+        let mut store = Store::new(root.join("sessions.json"), vec![s, other]);
         write("used", "/work", "");
         write("wrong", "/project", "");
         fs::write(dir.join("rollout-bad.jsonl"), "bad\n{}").unwrap();

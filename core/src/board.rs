@@ -187,13 +187,13 @@ mod tests {
         assert_eq!(next_nonempty_col(2, -1, [false; 5]), 2);
 
         // On a real board, emptiness follows the search/filter view.
-        let mut store = Store {
-            path: Default::default(),
-            sessions: vec![
+        let mut store = Store::new(
+            Default::default(),
+            vec![
                 Session::new("a".into(), "/p".into(), "t".into(), Agent::Codex),
                 Session::new("b".into(), "/p".into(), "t".into(), Agent::Codex),
             ],
-        };
+        );
         store.sessions[1].status = Status::Done;
         let mut board = Board::new(store);
         board.move_col(1);

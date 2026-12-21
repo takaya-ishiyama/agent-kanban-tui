@@ -6,6 +6,7 @@ pub mod tmux;
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     process::Command,
@@ -224,21 +225,119 @@ impl Session {
 pub struct Store {
     pub path: PathBuf,
     pub sessions: Vec<Session>,
+    /// 最後に読み込んだ／保存した時点の各セッション（id -> JSON）。
+    /// 保存時にディスクの現状と id 単位でマージし、GUI 版など
+    /// 別プロセスが同時起動していても相手の変更を消さないための
+    /// ベースライン。永続化はしない。
+    baseline: HashMap<String, String>,
+}
+
+/// 永続化される形でのスナップショット。log など `#[serde(skip)]`
+/// の項目は含まれないので、メモリ上だけの変化は「変更」と数えない。
+fn snapshot(sessions: &[Session]) -> HashMap<String, String> {
+    sessions
+        .iter()
+        .map(|s| (s.id.clone(), serde_json::to_string(s).unwrap_or_default()))
+        .collect()
 }
 
 impl Store {
-    pub fn load(path: PathBuf) -> Result<Self> {
-        let sessions = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.to_string()),
-        };
-        Ok(Self { path, sessions })
+    /// ディスクとは未同期の Store。ベースラインは空なので、手元の
+    /// セッションはすべて新規として保存時にマージされる。
+    pub fn new(path: PathBuf, sessions: Vec<Session>) -> Self {
+        Self {
+            path,
+            sessions,
+            baseline: HashMap::new(),
+        }
     }
 
-    pub fn save(&self) -> Result<()> {
+    fn read_disk(path: &PathBuf) -> Result<Vec<Session>> {
+        match fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn load(path: PathBuf) -> Result<Self> {
+        let sessions = Self::read_disk(&path)?;
+        let baseline = snapshot(&sessions);
+        Ok(Self {
+            path,
+            sessions,
+            baseline,
+        })
+    }
+
+    /// ディスク版を採用しつつ、永続化されない項目（log・監視状態・
+    /// Codex のベースライン）は手元のものを引き継ぐ。
+    fn adopt(disk: Session, local: Session) -> Session {
+        let mut disk = disk;
+        disk.log = local.log;
+        disk.codex_baseline = local.codex_baseline;
+        if disk.status == local.status {
+            disk.monitor = local.monitor;
+        }
+        disk
+    }
+
+    /// 保存前にディスクの現状を読み直し、ベースラインと比べて
+    /// id 単位でマージしてから書く。同時起動した別プロセスの
+    /// 追加・変更・削除を無言で上書きしないため。
+    /// - 片方だけ変更: 変更した側を採用
+    /// - 両方変更: updated_at が新しい方（同値なら手元優先）
+    /// - 片方で削除・もう片方未変更: 削除を反映
+    /// - 片方で削除・もう片方変更: 変更した側を残す
+    ///
+    /// ディスクが読めない／壊れている場合は上書きせずエラーにする。
+    pub fn save(&mut self) -> Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
+        let disk = Self::read_disk(&self.path)?;
+        let disk_snapshot = snapshot(&disk);
+        let disk_order: Vec<String> = disk.iter().map(|s| s.id.clone()).collect();
+        let mut disk_by_id: HashMap<String, Session> =
+            disk.into_iter().map(|s| (s.id.clone(), s)).collect();
+        let mut merged = Vec::with_capacity(self.sessions.len());
+        for local in std::mem::take(&mut self.sessions) {
+            let base = self.baseline.get(&local.id);
+            let local_json = serde_json::to_string(&local).unwrap_or_default();
+            match disk_by_id.remove(&local.id) {
+                Some(disk_session) => {
+                    let disk_json = &disk_snapshot[&local.id];
+                    let local_changed = base != Some(&local_json);
+                    let disk_changed = base != Some(disk_json);
+                    if local_json == *disk_json || (local_changed && !disk_changed) {
+                        merged.push(local);
+                    } else if !local_changed && disk_changed {
+                        merged.push(Self::adopt(disk_session, local));
+                    } else if disk_session.updated_at > local.updated_at {
+                        // 両方変更。updated_at 同値なら手元を優先する。
+                        merged.push(Self::adopt(disk_session, local));
+                    } else {
+                        merged.push(local);
+                    }
+                }
+                // ディスクに無い: 手元で新規追加したものか、相手が
+                // 削除したもの。未変更なら削除に従い、変更済みなら残す。
+                None if base.is_some() && base == Some(&local_json) => {}
+                None => merged.push(local),
+            }
+        }
+        // 手元に無いディスク側: 相手の新規追加は末尾に取り込む。
+        // 手元で削除したものは、相手が変更していなければ削除を反映し、
+        // 変更していれば残す。
+        for id in disk_order {
+            let Some(disk_session) = disk_by_id.remove(&id) else {
+                continue;
+            };
+            match self.baseline.get(&id) {
+                Some(base) if *base == disk_snapshot[&id] => {}
+                _ => merged.push(disk_session),
+            }
+        }
+        self.sessions = merged;
         let tmp = self
             .path
             .with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -250,7 +349,11 @@ impl Store {
             .open(&tmp)
             .and_then(|mut f| f.write_all(&bytes))
             .and_then(|_| fs::rename(tmp, &self.path))
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        // 書き込みに成功してからベースラインを進める。失敗時に
+        // 進めると、再試行で手元の変更が相手の旧版に負けてしまう。
+        self.baseline = snapshot(&self.sessions);
+        Ok(())
     }
 }
 
@@ -273,6 +376,135 @@ mod tests {
         let loaded = Store::load(path.clone()).unwrap();
         assert_eq!(loaded.sessions[0].instruction, "task");
         assert!(loaded.sessions[0].log.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+    fn card(id: &str, title: &str, updated_at: u64) -> Session {
+        let mut s = Session::new(title.into(), "/p".into(), "t".into(), Agent::Codex);
+        s.id = id.into();
+        s.created_at = 1;
+        s.updated_at = updated_at;
+        s.last_activity_at = updated_at;
+        s
+    }
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().join(format!("kanban-merge-{}", uuid::Uuid::new_v4()))
+    }
+
+    fn titles(store: &Store) -> Vec<(&str, &str)> {
+        store
+            .sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s.title.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_add_and_edit_both_survive() {
+        let path = temp_path();
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), card("b", "B", 10)]);
+        seed.save().unwrap();
+        // GUI と TUI が同じファイルを読んだ状態。
+        let mut one = Store::load(path.clone()).unwrap();
+        let mut two = Store::load(path.clone()).unwrap();
+        one.sessions.push(card("c", "C", 20));
+        one.save().unwrap();
+        two.sessions[1].title = "B2".into();
+        two.sessions[1].updated_at = 30;
+        two.save().unwrap();
+        // 相手の追加は保存時に手元へも取り込まれる。
+        assert_eq!(titles(&two), [("a", "A"), ("b", "B2"), ("c", "C")]);
+        let loaded = Store::load(path.clone()).unwrap();
+        assert_eq!(titles(&loaded), [("a", "A"), ("b", "B2"), ("c", "C")]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn both_changed_newer_updated_at_wins() {
+        let path = temp_path();
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), card("b", "B", 10)]);
+        seed.save().unwrap();
+        let mut one = Store::load(path.clone()).unwrap();
+        let mut two = Store::load(path.clone()).unwrap();
+        one.sessions[0].title = "newer".into();
+        one.sessions[0].updated_at = 200;
+        one.sessions[1].title = "disk".into();
+        one.sessions[1].updated_at = 100;
+        one.save().unwrap();
+        two.sessions[0].title = "older".into();
+        two.sessions[0].updated_at = 100;
+        // updated_at 同値なら保存する側（手元）を優先する。
+        two.sessions[1].title = "local".into();
+        two.sessions[1].updated_at = 100;
+        two.save().unwrap();
+        assert_eq!(titles(&two), [("a", "newer"), ("b", "local")]);
+        let loaded = Store::load(path.clone()).unwrap();
+        assert_eq!(titles(&loaded), [("a", "newer"), ("b", "local")]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn local_deletion_reflected_unless_disk_changed() {
+        let path = temp_path();
+        let mut sample = card("s", "sample", 10);
+        sample.sample = true;
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), sample]);
+        seed.save().unwrap();
+        // seed の sample 除去相当: ディスク未変更なら削除が反映される。
+        let mut one = Store::load(path.clone()).unwrap();
+        one.sessions.retain(|s| !s.sample);
+        one.save().unwrap();
+        assert_eq!(titles(&Store::load(path.clone()).unwrap()), [("a", "A")]);
+        // 相手が変更済みのカードは、こちらで消しても残る。
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), card("b", "B", 10)]);
+        seed.save().unwrap();
+        let mut one = Store::load(path.clone()).unwrap();
+        let mut two = Store::load(path.clone()).unwrap();
+        two.sessions[1].title = "B2".into();
+        two.sessions[1].updated_at = 20;
+        two.save().unwrap();
+        one.sessions.retain(|s| s.id != "b");
+        one.save().unwrap();
+        assert_eq!(titles(&one), [("a", "A"), ("b", "B2")]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn disk_deletion_drops_unchanged_but_keeps_changed() {
+        let path = temp_path();
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), card("b", "B", 10)]);
+        seed.save().unwrap();
+        let mut one = Store::load(path.clone()).unwrap();
+        let mut two = Store::load(path.clone()).unwrap();
+        two.sessions.retain(|s| s.id != "a");
+        two.save().unwrap();
+        // 未変更のまま保存しても、相手の削除を復活させない。
+        one.save().unwrap();
+        assert_eq!(titles(&one), [("b", "B")]);
+        // 手元で変更済みなら削除されずに残る。
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), card("b", "B", 10)]);
+        seed.save().unwrap();
+        let mut one = Store::load(path.clone()).unwrap();
+        let mut two = Store::load(path.clone()).unwrap();
+        two.sessions.retain(|s| s.id != "a");
+        two.save().unwrap();
+        one.sessions[0].title = "A2".into();
+        one.sessions[0].updated_at = 20;
+        one.save().unwrap();
+        assert_eq!(titles(&one), [("a", "A2"), ("b", "B")]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn broken_disk_file_is_not_clobbered() {
+        let path = temp_path();
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10)]);
+        seed.save().unwrap();
+        let mut one = Store::load(path.clone()).unwrap();
+        fs::write(&path, "broken").unwrap();
+        one.sessions[0].title = "A2".into();
+        assert!(one.save().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
         fs::remove_file(path).unwrap();
     }
 }

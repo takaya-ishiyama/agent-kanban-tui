@@ -360,10 +360,7 @@ mod tests {
     #[test]
     fn detail_actions_and_cancel() {
         use KeyCode::{Char, Enter, Esc};
-        let mut store = Store {
-            path: Default::default(),
-            sessions: vec![],
-        };
+        let mut store = Store::new(Default::default(), vec![]);
         store.seed();
         let mut app = App::new(store);
         app.mode = Mode::Detail(0);
@@ -390,15 +387,15 @@ mod tests {
     #[test]
     fn started_card_cannot_go_back_to_todo_or_edit() {
         use KeyCode::Char;
-        let mut store = Store {
-            path: Default::default(),
-            sessions: vec![kanban::Session::new(
+        let mut store = Store::new(
+            Default::default(),
+            vec![kanban::Session::new(
                 "a".into(),
                 "/p".into(),
                 "t".into(),
                 Agent::Codex,
             )],
-        };
+        );
         store.sessions[0].started = true;
         store.sessions[0].status = Status::Running;
         let mut app = App::new(store);
@@ -416,10 +413,7 @@ mod tests {
 
     #[test]
     fn filter_open_and_search() {
-        let mut store = Store {
-            path: Default::default(),
-            sessions: Vec::new(),
-        };
+        let mut store = Store::new(Default::default(), Vec::new());
         store.seed();
         let mut app = App::new(store);
         use KeyCode::{Char, Enter, Esc};
@@ -436,13 +430,13 @@ mod tests {
     fn empty_columns_are_skipped_but_still_receive_cards() {
         use KeyCode::{Char, Enter, Tab};
         let path = std::env::temp_dir().join(format!("kanban-nav-{}", std::process::id()));
-        let mut store = Store {
-            path: path.clone(),
-            sessions: vec![
+        let mut store = Store::new(
+            path.clone(),
+            vec![
                 kanban::Session::new("a".into(), "/p".into(), "t".into(), Agent::Codex),
                 kanban::Session::new("b".into(), "/p".into(), "t".into(), Agent::Codex),
             ],
-        };
+        );
         store.sessions[1].status = Status::Done;
         let mut app = App::new(store);
         // l / Tab jump over the three empty middle columns, then wrap.

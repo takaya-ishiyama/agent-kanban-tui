@@ -305,10 +305,7 @@ mod tests {
 
     #[test]
     fn renders_five_lanes_and_samples() {
-        let mut store = kanban::Store {
-            path: Default::default(),
-            sessions: vec![],
-        };
+        let mut store = kanban::Store::new(Default::default(), vec![]);
         store.seed();
         let mut app = App::new(store);
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
