@@ -111,6 +111,20 @@ impl Session {
         &mut self,
         start: impl FnOnce(&Session, &[String]) -> Result<()>,
     ) -> Result<()> {
+        // tmux は -c のディレクトリが無いと無言で $HOME で起動する。
+        // 移動・削除された作業先で resume しないよう先に止める。
+        if !Path::new(self.launch_dir()).is_dir() {
+            return Err(format!(
+                "作業ディレクトリが見つかりません: {}",
+                self.launch_dir()
+            ));
+        }
+        // 空白だけの会話 ID は「無し」と同じ扱いにする。そのまま
+        // resume すると失敗し続け、起動済みカードは直す手段がない。
+        if let Some(id) = &self.agent_session_id {
+            let id = id.trim();
+            self.agent_session_id = (!id.is_empty()).then(|| id.to_owned());
+        }
         let mut fresh_id = None;
         let mut baseline = None;
         if self.agent_session_id.is_none() {
@@ -339,6 +353,7 @@ mod tests {
     #[test]
     fn claude_commits_id_only_on_success() {
         let mut s = card(Agent::Claude);
+        s.project_path = ".".into();
         assert!(s.launch(|_, _| Err("failed".into())).is_err());
         assert!(s.agent_session_id.is_none());
         let mut id = String::new();
@@ -351,6 +366,30 @@ mod tests {
         assert_eq!(uuid.get_version_num(), 4);
         assert_eq!(id, uuid.to_string());
         assert_eq!(s.agent_session_id, Some(id));
+    }
+
+    #[test]
+    fn launch_refuses_missing_dir_and_blank_id() {
+        // 作業先が消えていると tmux は無言で $HOME で起動するため、
+        // 起動せずにエラーにする（worktree 側が消えた場合も同じ）。
+        let mut s = card(Agent::Claude);
+        s.agent_session_id = Some("saved".into());
+        let err = s.launch(|_, _| panic!("must not start")).unwrap_err();
+        assert!(err.contains("作業ディレクトリが見つかりません"), "{err}");
+        s.project_path = ".".into();
+        s.worktree_path = Some("/nonexistent-worktree".into());
+        assert!(s.launch(|_, _| panic!("must not start")).is_err());
+        // 空白だけの会話 ID は無し扱いで新規起動し、新しい ID が付く。
+        s.worktree_path = None;
+        s.agent_session_id = Some("  ".into());
+        let mut args = Vec::new();
+        s.launch(|_, a| {
+            args = a.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(args[..2], ["claude", "--session-id"]);
+        assert!(s.agent_session_id.is_some_and(|id| !id.trim().is_empty()));
     }
 
     #[test]

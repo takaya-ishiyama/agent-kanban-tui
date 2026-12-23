@@ -253,11 +253,28 @@ impl Store {
     }
 
     fn read_disk(path: &PathBuf) -> Result<Vec<Session>> {
-        match fs::read(path) {
-            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e.to_string()),
+        let sessions: Vec<Session> = match fs::read(path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        // id は tmux セッション名そのもの。重複すると保存マージで
+        // 片方が無言で消え、空や `:` 入りは別セッションを掴み得る。
+        // 壊れたファイルとして開かず、上書きもしない。
+        let mut seen = std::collections::HashSet::new();
+        for s in &sessions {
+            if s.id.is_empty()
+                || s.id
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ':' | '.'))
+            {
+                return Err(format!("sessions.json の id が不正です: {:?}", s.id));
+            }
+            if !seen.insert(&s.id) {
+                return Err(format!("sessions.json に重複した id があります: {}", s.id));
+            }
         }
+        Ok(sessions)
     }
 
     pub fn load(path: PathBuf) -> Result<Self> {
@@ -507,6 +524,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "broken");
         fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn duplicate_or_broken_ids_are_not_silently_dropped() {
+        let path = temp_path();
+        // 重複 id は保存マージで片方が無言で消えるため、開かずに
+        // エラーにする（ファイルは上書きしない）。
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10), card("a", "A2", 10)]);
+        seed.save().unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(Store::load(path.clone()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        // 空 id は capture が別セッションを掴み得るので同様に弾く。
+        fs::remove_file(&path).unwrap();
+        let mut seed = Store::new(path.clone(), vec![card("", "A", 10)]);
+        seed.save().unwrap();
+        assert!(Store::load(path.clone()).is_err());
+        fs::remove_file(path).unwrap();
+    }
 }
 
 impl Store {
@@ -631,6 +666,16 @@ impl Session {
     }
 
     pub fn transition(&mut self, status: Status) -> Result<()> {
+        self.transition_with(status, tmux::signal, tmux::capture, tmux::start)
+    }
+
+    fn transition_with(
+        &mut self,
+        status: Status,
+        signal: impl Fn(&str, bool) -> Result<()>,
+        capture: impl Fn(&str) -> Result<String>,
+        start: impl Fn(&Session, &[String]) -> Result<()>,
+    ) -> Result<()> {
         // 未着手＝未指示。起動済みを戻すと編集できてしまい、編集後の
         // 指示文が生きているセッションに渡らないまま消える。
         if status == Status::Todo && self.status != Status::Todo && self.started && !self.sample {
@@ -646,12 +691,21 @@ impl Session {
                 if !self.started {
                     return Err("未起動です".into());
                 }
-                tmux::signal(&self.id, true)?;
+                signal(&self.id, true)?;
             } else if self.status == Status::Paused {
-                tmux::signal(&self.id, false)?;
+                // 再起動で tmux が消えた一時停止カードには CONT の
+                // 送り先がない。capture も失敗するなら消えたものとして
+                // 進め、実行中への移動では下の resume 起動に回す。
+                // セッションが生きているのに signal だけ失敗した
+                // 場合は、止まったまま進めないようエラーにする。
+                if let Err(e) = signal(&self.id, false)
+                    && capture(&self.id).is_ok()
+                {
+                    return Err(e);
+                }
             }
-            if status == Status::Running && (!self.started || tmux::capture(&self.id).is_err()) {
-                self.launch(tmux::start)?;
+            if status == Status::Running && (!self.started || capture(&self.id).is_err()) {
+                self.launch(|s, args| start(s, args))?;
                 self.started = true;
                 self.log.clear();
             }
@@ -773,5 +827,67 @@ mod action_tests {
         .unwrap();
         assert_eq!(s.status, Status::Running);
         assert!(s.attention_reason.is_none());
+    }
+
+    #[test]
+    fn paused_card_restores_after_tmux_gone() {
+        use std::cell::RefCell;
+        let mut s = Session::new("x".into(), ".".into(), "task".into(), Agent::Claude);
+        s.started = true;
+        s.agent_session_id = Some("saved".into());
+        s.status = Status::Paused;
+        // 再起動後: CONT の送り先も capture 先も無い。詰まらずに
+        // 会話 ID で resume 起動する。
+        let launched = RefCell::new(Vec::new());
+        s.transition_with(
+            Status::Running,
+            |_, _| Err("no session".into()),
+            |_| Err("no session".into()),
+            |_, args| {
+                *launched.borrow_mut() = args.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(launched.into_inner(), ["claude", "--resume", "saved"]);
+        assert_eq!(s.status, Status::Running);
+        // 実行中以外へも移せる（完了・アーカイブで片付けられる）。
+        s.status = Status::Paused;
+        s.transition_with(
+            Status::Done,
+            |_, _| Err("no session".into()),
+            |_| Err("no session".into()),
+            |_, _| panic!("must not launch"),
+        )
+        .unwrap();
+        assert_eq!(s.status, Status::Done);
+        // セッションが生きているのに CONT だけ失敗したら止める。
+        s.status = Status::Paused;
+        assert!(
+            s.transition_with(
+                Status::Running,
+                |_, _| Err("kill failed".into()),
+                |_| Ok("log".into()),
+                |_, _| panic!("must not launch"),
+            )
+            .is_err()
+        );
+        assert_eq!(s.status, Status::Paused);
+    }
+
+    #[test]
+    fn alive_session_is_not_relaunched() {
+        // 二重の再開操作でも、生きているセッションは起動し直さない。
+        let mut s = Session::new("x".into(), ".".into(), "task".into(), Agent::Claude);
+        s.started = true;
+        s.status = Status::Attention;
+        s.transition_with(
+            Status::Running,
+            |_, _| panic!("must not signal"),
+            |_| Ok("log".into()),
+            |_, _| panic!("must not launch"),
+        )
+        .unwrap();
+        assert_eq!(s.status, Status::Running);
     }
 }
