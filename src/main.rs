@@ -27,6 +27,9 @@ struct App {
     trees: worktree::Tab,
     mode: Mode,
     fields: [String; 3],
+    deps: Vec<String>,
+    candidates: Vec<String>,
+    dep_cursor: usize,
     field: usize,
     agent: Agent,
     notice: String,
@@ -46,6 +49,9 @@ impl App {
             trees: Default::default(),
             mode: Mode::Board,
             fields: Default::default(),
+            deps: vec![],
+            candidates: vec![],
+            dep_cursor: 0,
             field: 0,
             agent: Agent::Claude,
             notice: String::new(),
@@ -55,6 +61,25 @@ impl App {
             drag: None,
             dirty: false,
         }
+    }
+
+    fn open_form(&mut self, edit: Option<usize>) {
+        let all = &self.board.store.sessions;
+        self.deps = edit.map(|i| all[i].depends_on.clone()).unwrap_or_default();
+        self.candidates = all
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| Some(*i) != edit && !s.sample && s.status != Status::Archived)
+            .map(|(_, s)| s.id.clone())
+            .collect();
+        for id in &self.deps {
+            if !self.candidates.contains(id) && !edit.is_some_and(|i| all[i].id == *id) {
+                self.candidates.push(id.clone());
+            }
+        }
+        self.dep_cursor = 0;
+        self.field = 0;
+        self.mode = Mode::Form(edit);
     }
 
     fn flush(&mut self) -> Result<()> {
@@ -123,16 +148,35 @@ impl App {
                 Enter if edit.is_some() => {
                     let i = edit.unwrap();
                     let [title, path, task] = self.fields.each_ref().map(|x| x.trim());
+                    b.store
+                        .validate_dependencies(&b.store.sessions[i].id, &self.deps)?;
                     b.store.sessions[i].edit(title, path, task, self.agent)?;
+                    b.store.sessions[i].depends_on.clone_from(&self.deps);
                     self.dirty = true;
                     self.mode = Mode::Detail(i);
                     self.flush()?;
                 }
-                Tab | Down => self.field = (self.field + 1) % 4,
-                BackTab | Up => self.field = (self.field + 3) % 4,
+                Up | Char('k') if self.field == 4 => {
+                    self.dep_cursor = self.dep_cursor.saturating_sub(1)
+                }
+                Down | Char('j') if self.field == 4 => {
+                    self.dep_cursor =
+                        (self.dep_cursor + 1).min(self.candidates.len().saturating_sub(1))
+                }
+                Char(' ') if self.field == 4 => {
+                    if let Some(id) = self.candidates.get(self.dep_cursor) {
+                        if self.deps.contains(id) {
+                            self.deps.retain(|d| d != id);
+                        } else {
+                            self.deps.push(id.clone());
+                        }
+                    }
+                }
+                Tab | Down => self.field = (self.field + 1) % 5,
+                BackTab | Up => self.field = (self.field + 4) % 5,
                 Enter if self.field < 3 => self.field += 1,
                 Enter => {
-                    b.add(&self.fields, self.agent)?;
+                    b.add(&self.fields, self.agent, &self.deps)?;
                     self.mode = Mode::Board;
                 }
                 Left | Right | Char(' ') if self.field == 3 => {
@@ -187,8 +231,7 @@ impl App {
                         s.instruction.clone(),
                     ];
                     self.agent = s.agent;
-                    self.field = 0;
-                    self.mode = Mode::Form(Some(i));
+                    self.open_form(Some(i));
                 }
                 Char('i') if b.store.sessions[i].started && !b.store.sessions[i].sample => {
                     self.fields[0].clear();
@@ -252,8 +295,7 @@ impl App {
                 }
                 Char('n') => {
                     self.fields = Default::default();
-                    self.field = 0;
-                    self.mode = Mode::Form(None);
+                    self.open_form(None);
                 }
                 Enter => {
                     if let Some(i) = b.selected() {
@@ -356,6 +398,35 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_multiple_dependencies_and_cancel() {
+        use KeyCode::{Char, Down, Esc, Tab};
+        let mut store = Store {
+            path: Default::default(),
+            sessions: vec![],
+        };
+        store.seed();
+        for s in &mut store.sessions[..3] {
+            s.sample = false;
+        }
+        let ids: Vec<_> = store.sessions[1..3].iter().map(|s| s.id.clone()).collect();
+        store.sessions[0].depends_on = vec![ids[0].clone()];
+        let mut app = App::new(store);
+        app.mode = Mode::Detail(0);
+        app.key(Char('e')).unwrap();
+        assert_eq!(app.candidates, ids);
+        for key in [Tab, Tab, Tab, Tab, Down, Char(' ')] {
+            app.key(key).unwrap();
+        }
+        assert_eq!(app.deps, ids);
+        app.key(Char(' ')).unwrap();
+        assert_eq!(app.deps, ids[..1]);
+        app.key(Char('k')).unwrap();
+        app.key(Char(' ')).unwrap();
+        app.key(Esc).unwrap();
+        assert_eq!(app.board.store.sessions[0].depends_on, ids[..1]);
+    }
 
     #[test]
     fn detail_actions_and_cancel() {

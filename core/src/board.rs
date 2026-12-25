@@ -104,9 +104,11 @@ impl Board {
             .clamp((row + 1).saturating_sub(capacity), row);
     }
 
-    pub fn add(&mut self, fields: &[String; 3], agent: Agent) -> Result<()> {
+    pub fn add(&mut self, fields: &[String; 3], agent: Agent, deps: &[String]) -> Result<()> {
         let [title, path, task] = fields.each_ref().map(|x| x.trim());
-        let s = Session::validated(title, path, task, agent)?;
+        let mut s = Session::validated(title, path, task, agent)?;
+        self.store.validate_dependencies(&s.id, deps)?;
+        s.depends_on = deps.to_vec();
         self.store.sessions.insert(0, s);
         if let Err(e) = self.store.save() {
             self.store.sessions.remove(0);
