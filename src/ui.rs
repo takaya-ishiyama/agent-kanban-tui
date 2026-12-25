@@ -69,7 +69,7 @@ fn summary(sessions: &[Session]) -> String {
     )
 }
 
-fn card(f: &mut Frame, area: Rect, s: &Session, selected: bool, hover: bool) {
+fn card(f: &mut Frame, area: Rect, s: &Session, all: &[Session], selected: bool, hover: bool) {
     let accent = if s.attention_reason == Some(Reason::Waiting) {
         AMBER
     } else {
@@ -99,7 +99,12 @@ fn card(f: &mut Frame, area: Rect, s: &Session, selected: bool, hover: bool) {
     let lines = vec![
         Line::from(format!("{project} · {}", s.agent.executable())),
         Line::from(s.branch.as_str()).fg(MUTED),
-        Line::from(format!("{}  {}分", s.badge(), minutes)).fg(accent),
+        Line::from(format!(
+            "{}  {}分",
+            s.dependency_wait(all).unwrap_or(s.badge()),
+            minutes
+        ))
+        .fg(accent),
         Line::from(links(s)),
     ];
     f.render_widget(Paragraph::new(lines).block(block).bg(bg), area);
@@ -135,6 +140,7 @@ fn board(f: &mut Frame, area: Rect, app: &mut App) {
                 f,
                 rect,
                 &b.store.sessions[i],
+                &b.store.sessions,
                 selected,
                 app.hover == Some(i),
             );
@@ -143,12 +149,31 @@ fn board(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn detail(f: &mut Frame, area: Rect, s: &Session) {
+fn dependency_label(all: &[Session], id: &str) -> String {
+    all.iter().find(|s| s.id == id).map_or_else(
+        || format!("不明 ({id})"),
+        |s| format!("{} [{}]", s.title, s.status.label()),
+    )
+}
+
+fn detail(f: &mut Frame, area: Rect, s: &Session, all: &[Session]) {
     use Constraint::*;
     let [info, log, attach] = Layout::vertical([Percentage(40), Min(3), Length(3)]).areas(area);
+    let deps = if s.depends_on.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "依存先: {}\n",
+            s.depends_on
+                .iter()
+                .map(|id| dependency_label(all, id))
+                .collect::<Vec<_>>()
+                .join("、")
+        )
+    };
     let body = format!(
-        "{} · {} · {} · {}\n{}\n\n{}",
-        s.badge(),
+        "{} · {} · {} · {}\n{deps}{}\n\n{}",
+        s.dependency_wait(all).unwrap_or(s.badge()),
         s.agent.executable(),
         s.branch,
         links(s),
@@ -227,7 +252,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             ""
         }
         Mode::Detail(i) => {
-            detail(f, body, &app.board.store.sessions[i]);
+            detail(
+                f,
+                body,
+                &app.board.store.sessions[i],
+                &app.board.store.sessions,
+            );
             let s = &app.board.store.sessions[i];
             let edit = if s.status == Status::Todo {
                 " e 編集 "
@@ -246,7 +276,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Mode::Instruction(i) => {
             let [info, input] = Layout::vertical([Min(0), Length(3)]).areas(body);
-            detail(f, info, &app.board.store.sessions[i]);
+            detail(
+                f,
+                info,
+                &app.board.store.sessions[i],
+                &app.board.store.sessions,
+            );
             let line = Line::from(format!("{}▏", app.fields[0]));
             let offset = line
                 .width()
@@ -261,8 +296,31 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             " Enter 送信  Esc 取消"
         }
         Mode::Form(edit) => {
-            let areas: [Rect; 4] =
-                Layout::vertical([Length(3), Length(3), Min(3), Length(3)]).areas(body);
+            let areas: [Rect; 5] =
+                Layout::vertical([Length(3), Length(3), Min(3), Length(3), Length(7)]).areas(body);
+            let active = app.field == 4;
+            let start =
+                (app.dep_cursor + 1).saturating_sub(areas[4].height.saturating_sub(2) as usize);
+            let rows = app
+                .candidates
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(5)
+                .map(|(i, id)| {
+                    let mark = if app.deps.contains(id) { "x" } else { " " };
+                    let label = dependency_label(&app.board.store.sessions, id);
+                    let row = Line::from(format!("[{mark}] {label}"));
+                    if active && app.dep_cursor == i {
+                        row.fg(AMBER).reversed()
+                    } else {
+                        row
+                    }
+                })
+                .collect::<Vec<_>>();
+            let list =
+                Paragraph::new(rows).block(panel("依存先（Tabで移動・↑↓/jk 選択・Space 切替）"));
+            f.render_widget(if active { list.fg(AMBER) } else { list }, areas[4]);
             for (i, label) in ["タイトル", "プロジェクトパス", "指示文", "エージェント"]
                 .iter()
                 .enumerate()
