@@ -329,16 +329,49 @@ impl Store {
                     let disk_json = &disk_snapshot[&local.id];
                     let local_changed = base != Some(&local_json);
                     let disk_changed = base != Some(disk_json);
-                    if local_json == *disk_json || (local_changed && !disk_changed) {
-                        merged.push(local);
+                    // 起動記録は単調: 一度起動したら未起動には戻ら
+                    // ない。古い手元を持つ側が後から保存しても、
+                    // 相手の（自動）起動を消さないための控え。
+                    let launched = local.started || disk_session.started;
+                    let conversations = [
+                        (
+                            local.agent_session_id.clone(),
+                            local.agent,
+                            local.project_path.clone(),
+                        ),
+                        (
+                            disk_session.agent_session_id.clone(),
+                            disk_session.agent,
+                            disk_session.project_path.clone(),
+                        ),
+                    ];
+                    let mut chosen = if local_json == *disk_json || (local_changed && !disk_changed)
+                    {
+                        local
                     } else if !local_changed && disk_changed {
-                        merged.push(Self::adopt(disk_session, local));
+                        Self::adopt(disk_session, local)
                     } else if disk_session.updated_at > local.updated_at {
                         // 両方変更。updated_at 同値なら手元を優先する。
-                        merged.push(Self::adopt(disk_session, local));
+                        Self::adopt(disk_session, local)
                     } else {
-                        merged.push(local);
+                        local
+                    };
+                    chosen.started |= launched;
+                    // 会話 ID も起動側のものを失わない。ただし
+                    // エージェント／作業先が変わる編集で意図的に
+                    // リセットされた ID は復活させない。
+                    if chosen.started && chosen.agent_session_id.is_none() {
+                        for (conversation, agent, path) in conversations {
+                            if conversation.is_some()
+                                && agent == chosen.agent
+                                && path == chosen.project_path
+                            {
+                                chosen.agent_session_id = conversation;
+                                break;
+                            }
+                        }
                     }
+                    merged.push(chosen);
                 }
                 // ディスクに無い: 手元で新規追加したものか、相手が
                 // 削除したもの。未変更なら削除に従い、変更済みなら残す。
@@ -513,6 +546,33 @@ mod tests {
         one.sessions[0].updated_at = 20;
         one.save().unwrap();
         assert_eq!(titles(&one), [("a", "A2"), ("b", "B")]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn merge_never_loses_launch_record() {
+        // 片方が自動起動して保存した後、古い手元を持つもう片方が
+        // 衝突エラー等で未起動のまま保存しても、起動記録と会話 ID
+        // は消えない（started は一度 true になれば戻らない）。
+        let path = temp_path();
+        let mut seed = Store::new(path.clone(), vec![card("a", "A", 10)]);
+        seed.save().unwrap();
+        let mut one = Store::load(path.clone()).unwrap();
+        let mut two = Store::load(path.clone()).unwrap();
+        one.sessions[0].status = Status::Running;
+        one.sessions[0].started = true;
+        one.sessions[0].agent_session_id = Some("conv".into());
+        one.sessions[0].updated_at = 100;
+        one.save().unwrap();
+        two.sessions[0].status = Status::Attention;
+        two.sessions[0].attention_reason = Some(Reason::Error);
+        two.sessions[0].updated_at = 200;
+        two.save().unwrap();
+        assert!(two.sessions[0].started);
+        assert_eq!(two.sessions[0].agent_session_id.as_deref(), Some("conv"));
+        let loaded = Store::load(path.clone()).unwrap();
+        assert!(loaded.sessions[0].started);
+        assert_eq!(loaded.sessions[0].agent_session_id.as_deref(), Some("conv"));
         fs::remove_file(path).unwrap();
     }
 
@@ -708,10 +768,24 @@ impl Session {
                     return Err(e);
                 }
             }
-            if status == Status::Running && (!self.started || capture(&self.id).is_err()) {
-                self.launch(|s, args| start(s, args))?;
+            if status == Status::Running {
+                // 手元が未起動でも tmux セッションが生きていれば、
+                // 同時起動した相手が先に（自動）起動したか、起動直後
+                // 保存前に落ちたもの。再 launch すると同名衝突で
+                // エラーになり、動いているエージェントが未起動の
+                // エラー停止に化けるので、既存セッションを引き継ぐ。
+                // 両者がほぼ同時に launch して衝突した場合も同じ。
+                if capture(&self.id).is_err() {
+                    match self.launch(|s, args| start(s, args)) {
+                        Ok(()) => {}
+                        Err(_) if capture(&self.id).is_ok() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !self.started {
+                    self.log.clear();
+                }
                 self.started = true;
-                self.log.clear();
             }
         }
         self.change(status, None);
@@ -877,6 +951,51 @@ mod action_tests {
             .is_err()
         );
         assert_eq!(s.status, Status::Paused);
+    }
+
+    #[test]
+    fn unstarted_card_adopts_existing_tmux_session() {
+        // GUI/TUI 同時起動で相手が先に自動起動した場合や、起動直後
+        // 保存前に落ちた場合、手元は未起動でも tmux セッションは
+        // 生きている。再度 launch すると同名衝突でエラーになり、
+        // 動いているエージェントが「エラー停止・未起動」に化ける。
+        // 既存セッションを引き継いで起動済みにする。
+        let mut s = Session::new("x".into(), ".".into(), "task".into(), Agent::Claude);
+        s.transition_with(
+            Status::Running,
+            |_, _| panic!("must not signal"),
+            |_| Ok("log".into()),
+            |_, _| panic!("must not launch"),
+        )
+        .unwrap();
+        assert_eq!(s.status, Status::Running);
+        assert!(s.started);
+    }
+
+    #[test]
+    fn launch_collision_with_concurrent_start_adopts_session() {
+        // 両プロセスがほぼ同時に launch した場合、負けた側は
+        // 同名セッション衝突で失敗するが、その時点で勝者の
+        // セッションは存在するので引き継ぐ。
+        use std::cell::Cell;
+        let captures = Cell::new(0);
+        let mut s = Session::new("x".into(), ".".into(), "task".into(), Agent::Claude);
+        s.transition_with(
+            Status::Running,
+            |_, _| panic!("must not signal"),
+            |_| {
+                captures.set(captures.get() + 1);
+                if captures.get() == 1 {
+                    Err("no session".into())
+                } else {
+                    Ok("log".into())
+                }
+            },
+            |_, _| Err("duplicate session".into()),
+        )
+        .unwrap();
+        assert_eq!(s.status, Status::Running);
+        assert!(s.started);
     }
 
     #[test]

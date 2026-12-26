@@ -125,6 +125,20 @@ impl Session {
             let id = id.trim();
             self.agent_session_id = (!id.is_empty()).then(|| id.to_owned());
         }
+        // 作成・編集時の検証を通っていない旧データ等で指示文が
+        // 空／`-` 始まりだと、自動起動で空の指示やフラグとして
+        // 解釈される起動になる。resume で指示文を使わない場合
+        // （Claude/Codex の会話 ID あり）だけ除いて止める。
+        let resumes = matches!(
+            (self.agent, &self.agent_session_id),
+            (Agent::Claude | Agent::Codex, Some(_))
+        );
+        if !resumes
+            && (self.instruction.trim().is_empty()
+                || self.instruction.trim_start().starts_with('-'))
+        {
+            return Err("指示文が空か、先頭が - のため起動できません".into());
+        }
         let mut fresh_id = None;
         let mut baseline = None;
         if self.agent_session_id.is_none() {
@@ -390,6 +404,29 @@ mod tests {
         .unwrap();
         assert_eq!(args[..2], ["claude", "--session-id"]);
         assert!(s.agent_session_id.is_some_and(|id| !id.trim().is_empty()));
+    }
+
+    #[test]
+    fn launch_refuses_blank_or_flag_instruction_unless_resuming() {
+        for instruction in ["", "  ", "-flag"] {
+            let mut s = card(Agent::Claude);
+            s.project_path = ".".into();
+            s.instruction = instruction.into();
+            let err = s.launch(|_, _| panic!("must not start")).unwrap_err();
+            assert!(err.contains("指示文"), "{err}");
+        }
+        // resume では指示文を渡さないので空でも起動できる。
+        let mut s = card(Agent::Claude);
+        s.project_path = ".".into();
+        s.instruction = String::new();
+        s.agent_session_id = Some("saved".into());
+        let mut args = Vec::new();
+        s.launch(|_, a| {
+            args = a.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(args, ["claude", "--resume", "saved"]);
     }
 
     #[test]

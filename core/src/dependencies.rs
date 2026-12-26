@@ -65,17 +65,54 @@ impl Session {
         if self.status != Status::Todo || self.started {
             return None;
         }
-        let mut wait = None;
+        if self.in_deadlocked_cycle(all) {
+            return Some("循環依存");
+        }
+        let (mut missing, mut archived, mut waiting) = (false, false, false);
         for id in &self.depends_on {
             match all.iter().find(|s| s.id == *id).map(|s| s.status) {
                 Some(Status::Review | Status::Done) => {}
                 Some(Status::Attention) => return Some("依存先が要対応"),
-                None => wait = Some("依存先が不明"),
-                _ if wait.is_none() => wait = Some("依存待ち"),
+                Some(Status::Archived) => archived = true,
+                None => missing = true,
+                _ => waiting = true,
+            }
+        }
+        // アーカイブ済み依存先は二度と充足しないので、待てば
+        // 進む通常の依存待ちとは区別する。
+        if missing {
+            Some("依存先が不明")
+        } else if archived {
+            Some("依存先がアーカイブ")
+        } else if waiting {
+            Some("依存待ち")
+        } else {
+            None
+        }
+    }
+
+    /// 保存時検証をすり抜けた循環（GUI/TUI 同時編集のマージや
+    /// 手編集 JSON）で無言で詰まらないよう検出する。循環の輪の
+    /// 中に起動済み・未着手以外のカードがあればそちらが進み
+    /// 得るので、全員が未着手・未起動の輪だけを詰まりとみなす。
+    fn in_deadlocked_cycle(&self, all: &[Session]) -> bool {
+        let mut stack: Vec<&str> = self.depends_on.iter().map(String::as_str).collect();
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == self.id {
+                return true;
+            }
+            match all
+                .iter()
+                .find(|s| s.id == id && s.status == Status::Todo && !s.started)
+            {
+                Some(target) if seen.insert(id) => {
+                    stack.extend(target.depends_on.iter().map(String::as_str))
+                }
                 _ => {}
             }
         }
-        wait
+        false
     }
 }
 
@@ -131,6 +168,32 @@ mod tests {
         s.sample = true;
         assert!(!s.ready(&all));
         assert!(!card("x", Todo, &[]).ready(&all));
+    }
+    #[test]
+    fn wait_labels_distinguish_dead_ends() {
+        // 同時編集のマージ等で生じた循環は「依存待ち」のまま無言で
+        // 詰まらせず、循環と分かる表示にする。ただし循環相手が
+        // 既に起動していれば進み得るので通常の依存待ち。
+        let a = card("a", Todo, &["b"]);
+        let b = card("b", Todo, &["a"]);
+        assert_eq!(a.dependency_wait(&[a.clone(), b.clone()]), Some("循環依存"));
+        let mut running_b = b.clone();
+        running_b.status = Running;
+        running_b.started = true;
+        assert_eq!(a.dependency_wait(&[a.clone(), running_b]), Some("依存待ち"));
+        // 自己依存（手編集 JSON 等）も循環。
+        let selfish = card("s", Todo, &["s"]);
+        assert_eq!(
+            selfish.dependency_wait(std::slice::from_ref(&selfish)),
+            Some("循環依存")
+        );
+        // アーカイブ済み依存先は二度と充足しないので、通常の
+        // 依存待ちと区別して知らせる。
+        let c = card("c", Todo, &["d"]);
+        assert_eq!(
+            c.dependency_wait(&[card("d", Archived, &[])]),
+            Some("依存先がアーカイブ")
+        );
     }
     #[test]
     fn failure_stops_retries() {
